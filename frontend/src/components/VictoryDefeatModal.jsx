@@ -1,7 +1,8 @@
+import { useEffect, useState } from "react";
 import { getHeroById, getTierForElo, getNextTierProgress } from "../data/animeData.js";
 import { socket } from "../socket.js";
-import { useEffect, useState } from "react";
 import audioManager from "../services/audioManager.js";
+import Character3DViewer from "./Character3DViewer.jsx";
 
 export default function VictoryDefeatModal({ result, onContinue }) {
   const { players, winnerSocketId, reason } = result;
@@ -46,6 +47,22 @@ export default function VictoryDefeatModal({ result, onContinue }) {
             {disconnected ? "OPPONENT FORFEITED" : didWin ? "⚡ VICTORY ⚡" : "💀 DEFEAT 💀"}
           </span>
         </div>
+
+        {/* 3D Victory / Defeat Reaction Preview */}
+        {selfHero && (
+          <div style={{ maxWidth: 280, margin: "4px auto 12px" }}>
+            <Character3DViewer
+              characterId={selfHero.id}
+              animation={didWin ? "victory" : "defeat"}
+              height={190}
+              interactive={true}
+              autoRotate={didWin}
+              showPedestal={true}
+              showBadge={false}
+              cameraDistance={4.05}
+            />
+          </div>
+        )}
 
         {/* Hero Reaction Quote */}
         <div style={{ textAlign: "center", fontStyle: "italic", fontSize: 13, color: "var(--text-dim)", margin: "8px 0 20px 0" }}>

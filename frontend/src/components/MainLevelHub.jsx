@@ -2,6 +2,7 @@ import { useState, useEffect } from "react";
 import { getHeroById, getTierForElo } from "../data/animeData.js";
 import { fetchLevels, fetchLevelProgress } from "../api.js";
 import audioManager from "../services/audioManager.js";
+import CharacterSelectModal from "./CharacterSelectModal.jsx";
 
 const SUPPORTED_LANGUAGES = [
   { key: "c", label: "C", icon: "⚙️", color: "#38bdf8" },
@@ -11,15 +12,16 @@ const SUPPORTED_LANGUAGES = [
   { key: "javascript", label: "JAVASCRIPT", icon: "⚡", color: "#ffd700" }
 ];
 
-export default function MainLevelHub({ player, onStartLevel, onBack }) {
+export default function MainLevelHub({ player, onStartLevel, onBack, onProfileUpdate }) {
   const [levels, setLevels] = useState([]);
   const [progress, setProgress] = useState([]);
   const [maxUnlocked, setMaxUnlocked] = useState(1);
   const [activeLevelId, setActiveLevelId] = useState(1);
   const [selectedLang, setSelectedLang] = useState("javascript");
   const [loading, setLoading] = useState(true);
+  const [showCharSelect, setShowCharSelect] = useState(false);
 
-  const hero = getHeroById(player?.heroId || "naruto");
+  const hero = getHeroById(player?.heroId || "cyber-ninja");
   const tier = getTierForElo(player?.elo || 1000);
 
   useEffect(() => {
@@ -129,6 +131,19 @@ export default function MainLevelHub({ player, onStartLevel, onBack }) {
         </div>
 
         <div className="top-stats-pills">
+          <button
+            type="button"
+            className="top-stat-chip"
+            style={{ cursor: "pointer", borderColor: hero.color, color: hero.color, background: `${hero.color}18` }}
+            onClick={() => {
+              audioManager.playClick();
+              setShowCharSelect(true);
+            }}
+            title="Select & preview 3D character"
+          >
+            <span>{hero.emoji}</span>
+            <span>3D HERO: {hero.name.toUpperCase()}</span>
+          </button>
           <div className="top-stat-chip elo">
             <span>⚔️</span>
             <span>{player?.elo || 1000} ELO</span>
@@ -244,6 +259,14 @@ export default function MainLevelHub({ player, onStartLevel, onBack }) {
           </div>
         )}
       </div>
+
+      {showCharSelect && (
+        <CharacterSelectModal
+          profile={player}
+          onClose={() => setShowCharSelect(false)}
+          onCharacterSaved={(updated) => onProfileUpdate?.(updated)}
+        />
+      )}
     </div>
   );
 }

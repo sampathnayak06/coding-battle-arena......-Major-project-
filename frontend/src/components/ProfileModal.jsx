@@ -1,9 +1,12 @@
+import { useState } from "react";
 import { getHeroById, getTierForElo } from "../data/animeData.js";
+import CharacterSelectModal from "./CharacterSelectModal.jsx";
 
-export default function ProfileModal({ profile, onClose, onLogout }) {
+export default function ProfileModal({ profile, onClose, onLogout, onCharacterSaved }) {
+  const [showCharSelect, setShowCharSelect] = useState(false);
   if (!profile) return null;
 
-  const hero = getHeroById(profile.heroId || "naruto");
+  const hero = getHeroById(profile.heroId || "cyber-ninja");
   const tier = getTierForElo(profile.elo || 1000);
   const playerLevel = Math.floor((profile.coins || 0) / 100) + 1;
   const winRate = profile.wins + profile.losses > 0
@@ -163,7 +166,14 @@ export default function ProfileModal({ profile, onClose, onLogout }) {
         )}
 
         {/* Actions */}
-        <div style={{ display: "flex", gap: 12, marginTop: 24 }}>
+        <div style={{ display: "flex", gap: 10, marginTop: 22, flexWrap: "wrap" }}>
+          <button
+            className="btn btn-start"
+            onClick={() => setShowCharSelect(true)}
+            style={{ flex: "1 1 100%", background: `linear-gradient(90deg, ${hero.color}, var(--neon-cyan))` }}
+          >
+            🥷 Change 3D Character ({hero.name})
+          </button>
           <button className="btn btn-ghost" onClick={onClose} style={{ flex: 1 }}>
             Close
           </button>
@@ -174,6 +184,16 @@ export default function ProfileModal({ profile, onClose, onLogout }) {
           )}
         </div>
       </div>
+
+      {showCharSelect && (
+        <CharacterSelectModal
+          profile={profile}
+          onClose={() => setShowCharSelect(false)}
+          onCharacterSaved={(updated) => {
+            onCharacterSaved?.(updated);
+          }}
+        />
+      )}
     </div>
   );
 }

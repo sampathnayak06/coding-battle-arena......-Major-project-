@@ -1,4 +1,5 @@
 import { useEffect, useState, useRef } from "react";
+import { createPortal } from "react-dom";
 import { fetchLevels, fetchLevelProgress } from "../api.js";
 import audioManager from "../services/audioManager.js";
 
@@ -60,9 +61,18 @@ export default function CampaignMapPage({ player, onStartLevel, onBack }) {
     setSelectedLang(langKey);
   }
 
+  function scrollToTopSmooth() {
+    window.scrollTo({ top: 0, behavior: "smooth" });
+    document.documentElement.scrollTo?.({ top: 0, behavior: "smooth" });
+    document.body.scrollTo?.({ top: 0, behavior: "smooth" });
+  }
+
   function handleNodeClick(lvl) {
     const isUnlocked = lvl.levelId <= maxUnlocked;
     audioManager.playClick();
+
+    // Automatically scroll smoothly upwards when clicking any level node (e.g. Level 1 at bottom)
+    scrollToTopSmooth();
 
     if (isUnlocked) {
       setSelectedLevel(lvl);
@@ -282,8 +292,8 @@ export default function CampaignMapPage({ player, onStartLevel, onBack }) {
       </div>
     </div>
 
-    {/* --- LEVEL START LAUNCH MODAL (MOVED OUTSIDE SHELL FOR FULL-SCREEN VIEWPORT COVERAGE) --- */}
-    {selectedLevel && (
+    {/* --- LEVEL START LAUNCH MODAL (PORTAL TO BODY FOR GUARANTEED FULL-VIEWPORT CENTERING) --- */}
+    {selectedLevel && createPortal(
       <div
         className="modal-backdrop"
         style={{
@@ -374,6 +384,7 @@ export default function CampaignMapPage({ player, onStartLevel, onBack }) {
                 const lvl = selectedLevel;
                 const lang = selectedLang;
                 setSelectedLevel(null);
+                scrollToTopSmooth();
                 onStartLevel({ levelId: lvl.levelId, levelConfig: lvl, language: lang });
               }}
               style={{ flex: 1.8, padding: "14px 20px", fontSize: 14, background: `linear-gradient(90deg, ${selectedLevel.color}, var(--neon-cyan))` }}
@@ -382,7 +393,8 @@ export default function CampaignMapPage({ player, onStartLevel, onBack }) {
             </button>
           </div>
         </div>
-      </div>
+      </div>,
+      document.body
     )}
   </>
   );

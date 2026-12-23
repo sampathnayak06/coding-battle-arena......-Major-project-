@@ -1,21 +1,26 @@
 import { useEffect, useState } from "react";
-import { animeHeroes, getTierForElo } from "../data/animeData.js";
+import { getHeroById, getTierForElo } from "../data/animeData.js";
+import { socket } from "../socket.js";
 import audioManager from "../services/audioManager.js";
-
-function heroFor(heroId) {
-  return animeHeroes.find((h) => h.id === heroId) || animeHeroes[0];
-}
+import Character3DBattleStage from "./Character3DBattleStage.jsx";
 
 export default function PreMatchLobby({ matchData, player, onFightStart, onBack }) {
   const [countdown, setCountdown] = useState(3);
   const [fightText, setFightText] = useState("");
 
-  const selfHero = heroFor(player?.heroId);
+  const selfHero = getHeroById(player?.heroId || "cyber-ninja");
   const selfTier = getTierForElo(player?.elo || 1000);
 
   const isVsAI = matchData?.vsAI;
-  const opponentHero = isVsAI ? heroFor("gojo") : heroFor("saitama");
-  const opponentName = isVsAI ? `Cyber AI Bot (Lvl ${matchData?.level?.level || 1})` : "Opponent";
+  const remoteOpponent = Array.isArray(matchData?.players)
+    ? matchData.players.find((p) => p.socketId !== socket.id && !p.isAI)
+    : null;
+  const opponentHero = isVsAI
+    ? getHeroById("ai-warrior")
+    : getHeroById(remoteOpponent?.heroId || matchData?.opponentHeroId || "dragon-knight");
+  const opponentName = isVsAI
+    ? `Cyber AI Bot (Lvl ${matchData?.level?.level || 1})`
+    : remoteOpponent?.username || "Opponent";
   const opponentElo = isVsAI ? 1200 + (matchData?.level?.level || 1) * 40 : 1240;
   const opponentTier = getTierForElo(opponentElo);
 
@@ -60,6 +65,19 @@ export default function PreMatchLobby({ matchData, player, onFightStart, onBack 
         </h2>
       </div>
 
+      {/* Live 3D Face-Off Stage */}
+      <div style={{ width: "100%", maxWidth: 780, margin: "8px auto 16px" }}>
+        <Character3DBattleStage
+          selfHeroId={selfHero.id}
+          opponentHeroId={opponentHero.id}
+          selfAnimation={fightText ? "run" : "idle"}
+          opponentAnimation={fightText ? "run" : "idle"}
+          selfLabel={player?.username || "YOU"}
+          opponentLabel={opponentName}
+          height={230}
+        />
+      </div>
+
       <div className="pre-match-versus-container">
         {/* Player 1 Card */}
         <div className="pre-match-card self">
@@ -71,7 +89,7 @@ export default function PreMatchLobby({ matchData, player, onFightStart, onBack 
           <div className="pre-match-info">
             <span className="pre-match-username">{player?.username || "You"}</span>
             <span className="pre-match-tier-badge" style={{ background: `${selfHero.color}30`, color: selfHero.color }}>
-              {selfTier.name}
+              {selfHero.name} · {selfTier.name}
             </span>
             <span className="pre-match-elo">ELO {player?.elo || 1000}</span>
           </div>
@@ -97,7 +115,7 @@ export default function PreMatchLobby({ matchData, player, onFightStart, onBack 
           <div className="pre-match-info">
             <span className="pre-match-username">{opponentName}</span>
             <span className="pre-match-tier-badge" style={{ background: `${opponentHero.color}30`, color: opponentHero.color }}>
-              {opponentTier.name}
+              {opponentHero.name} · {opponentTier.name}
             </span>
             <span className="pre-match-elo">ELO {opponentElo}</span>
           </div>

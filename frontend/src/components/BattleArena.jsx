@@ -3,6 +3,7 @@ import { socket } from "../socket.js";
 import { animeHeroes, getTierForElo, getHeroById } from "../data/animeData.js";
 import audioManager from "../services/audioManager.js";
 import PreMatchLobby from "./PreMatchLobby.jsx";
+import Character3DBattleStage from "./Character3DBattleStage.jsx";
 import { evaluateCodeSubmission } from "../services/codeEvaluator.js";
 
 function formatTime(ms) {
@@ -20,6 +21,10 @@ const LANGUAGE_EFFECT_CLASSES = {
   html: "attack-vfx-html",
   css: "attack-vfx-css"
 };
+
+const SKIP_PARTICIPATION_SCORE = 25;
+const SKIP_PARTICIPATION_XP = 15;
+const SKIP_NOTIFICATION_TEXT = "Question Skipped! Participation points awarded.";
 
 export default function BattleArena({ matchData, player, onMatchEnd, onBack }) {
   const { roomCode, series, endsAt, vsAI, language, level } = matchData;
@@ -58,13 +63,55 @@ export default function BattleArena({ matchData, player, onMatchEnd, onBack }) {
   const [testCaseOutput, setTestCaseOutput] = useState(null);
   const [isRunningCode, setIsRunningCode] = useState(false);
   const [runResultBanner, setRunResultBanner] = useState(null);
+  const [skippedCount, setSkippedCount] = useState(0);
+  const [participationScore, setParticipationScore] = useState(0);
+  const [participationXp, setParticipationXp] = useState(0);
+  const skippedIndicesRef = useRef(new Set());
+  const submittedIndicesRef = useRef(new Set());
+  const questionHistoryRef = useRef([]);
+  const skippedIdsRef = useRef([]);
+  const skipAdvanceTimerRef = useRef(null);
 
-  const selfHero = getHeroById(player?.heroId || "kairo");
+  const selfHero = getHeroById(player?.heroId || "cyber-ninja");
   const selfTier = getTierForElo(player?.elo || 1000);
 
-  const opponentHero = vsAI ? getHeroById("gojo") : getHeroById("saitama");
+  const remoteOpponent = Array.isArray(matchData?.players)
+    ? matchData.players.find((p) => p.socketId !== socket.id && !p.isAI)
+    : null;
+  const opponentHero = vsAI
+    ? getHeroById("ai-warrior")
+    : getHeroById(remoteOpponent?.heroId || matchData?.opponentHeroId || "dragon-knight");
   const opponentElo = vsAI ? 1200 + (level?.level || 1) * 40 : 1240;
   const opponentTier = getTierForElo(opponentElo);
+
+  // Live 3D Character Animation States (idle | run | attack | hit | victory | defeat)
+  const [selfAnim, setSelfAnim] = useState("idle");
+  const [opponentAnim, setOpponentAnim] = useState("idle");
+  const animResetRef = useRef(null);
+
+  const triggerClash = (attacker, durationMs = 900) => {
+    if (matchEndedRef.current) return;
+    if (animResetRef.current) clearTimeout(animResetRef.current);
+    if (attacker === "self") {
+      setSelfAnim("attack");
+      setOpponentAnim("hit");
+    } else if (attacker === "opponent") {
+      setOpponentAnim("attack");
+      setSelfAnim("hit");
+    }
+    animResetRef.current = setTimeout(() => {
+      if (!matchEndedRef.current) {
+        setSelfAnim("idle");
+        setOpponentAnim("idle");
+      }
+    }, durationMs);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (animResetRef.current) clearTimeout(animResetRef.current);
+    };
+  }, []);
 
   const accuracy = answeredCount > 0 ? Math.round((correctCount / answeredCount) * 100) : 0;
   const question = series[currentIndex];
@@ -98,6 +145,10 @@ export default function BattleArena({ matchData, player, onMatchEnd, onBack }) {
       if (hintTimerRef.current) {
         clearInterval(hintTimerRef.current);
         hintTimerRef.current = null;
+      }
+      if (skipAdvanceTimerRef.current) {
+        clearTimeout(skipAdvanceTimerRef.current);
+        skipAdvanceTimerRef.current = null;
       }
     };
   }, []);
@@ -179,10 +230,34 @@ export default function BattleArena({ matchData, player, onMatchEnd, onBack }) {
         setQuestionsCleared(data.questionsCleared);
         setAnsweredCount((c) => c + 1);
 
-        if (data.isCorrect) {
+        if (data.isSkipped) {
+          setCombo(0);
+          setSpeedRating("SKIPPED");
+          setSkippedCount(typeof data.skippedCount === "number" ? data.skippedCount : (s) => s + 1);
+          setParticipationScore(
+            typeof data.participationScore === "number"
+              ? data.participationScore
+              : (p) => p + SKIP_PARTICIPATION_SCORE
+          );
+          setParticipationXp((x) => x + SKIP_PARTICIPATION_XP);
+          setRunResultBanner({
+            type: "skipped",
+            title: SKIP_NOTIFICATION_TEXT,
+            details: `+${SKIP_PARTICIPATION_SCORE} participation pts · +${SKIP_PARTICIPATION_XP} XP awarded. Advancing to the next round…`
+          });
+          addBattleLog(`SKIPPED: Question skipped. +${SKIP_PARTICIPATION_SCORE} participation pts (+${SKIP_PARTICIPATION_XP} XP).`);
+          setLastResult({
+            isCorrect: false,
+            isSkipped: true,
+            correctIndex: null,
+            correctAnswer: "",
+            explanation: SKIP_NOTIFICATION_TEXT
+          });
+        } else if (data.isCorrect) {
           setCorrectCount((c) => c + 1);
           setCombo(data.combo || 1);
           setSpeedRating(data.speedRating);
+          triggerClash("self");
 
           triggerLanguageVfx(language);
 
@@ -213,6 +288,7 @@ export default function BattleArena({ matchData, player, onMatchEnd, onBack }) {
         } else {
           setCombo(0);
           setSpeedRating("WRONG");
+          triggerClash("opponent");
           audioManager.playIncorrect();
           audioManager.playDamageTaken();
           triggerHeroDialogue(selfHero.dialogue.wrong);
@@ -228,6 +304,7 @@ export default function BattleArena({ matchData, player, onMatchEnd, onBack }) {
 
         setLastResult({
           isCorrect: data.isCorrect,
+          isSkipped: Boolean(data.isSkipped),
           correctIndex: data.correctIndex,
           correctAnswer: data.correctAnswer || (question?.options ? question.options[data.correctIndex] : ""),
           explanation: data.explanation || question?.explanation || ""
@@ -251,7 +328,8 @@ export default function BattleArena({ matchData, player, onMatchEnd, onBack }) {
           setLocked(false);
           setSpeedRating(null);
           setTestCaseOutput(null);
-        }, 550);
+          setRunResultBanner(null);
+        }, data.isSkipped ? 900 : 550);
       } else {
         setOpponentHp(data.hp);
         if (data.opponentHp !== null && data.opponentHp !== undefined) {
@@ -266,6 +344,7 @@ export default function BattleArena({ matchData, player, onMatchEnd, onBack }) {
         setSelfHp(data.opponentHp);
       }
       if (data.damageDealt && data.isCorrect) {
+        triggerClash("opponent");
         audioManager.playDamageTaken();
         triggerHeroDialogue(opponentHero.dialogue.correct, opponentHero.name);
         addBattleLog(`${opponentHero.name} (AI) attacked! Dealt -${data.damageDealt} HP`);
@@ -281,10 +360,14 @@ export default function BattleArena({ matchData, player, onMatchEnd, onBack }) {
 
     function onMatchEndEvent(payload) {
       if (payload.winnerSocketId === socket.id) {
+        setSelfAnim("victory");
+        setOpponentAnim("defeat");
         audioManager.playWin();
         triggerHeroDialogue(selfHero.dialogue.victory);
         addBattleLog(`VICTORY! ${selfHero.name} won the match!`);
       } else {
+        setSelfAnim("defeat");
+        setOpponentAnim("victory");
         audioManager.playDefeat();
         triggerHeroDialogue(selfHero.dialogue.defeat);
         addBattleLog(`DEFEAT! Match finished.`);
@@ -397,12 +480,14 @@ export default function BattleArena({ matchData, player, onMatchEnd, onBack }) {
       setQuestionsCleared((q) => q + 1);
       setCombo((c) => c + 1);
       setOpponentHp((hp) => Math.max(0, hp - 20));
+      triggerClash("self");
       audioManager.playCorrect();
       audioManager.playReward();
       triggerLanguageVfx(language);
     } else {
       setCombo(0);
       setSelfHp((hp) => Math.max(0, hp - 10));
+      triggerClash("opponent");
       audioManager.playIncorrect();
     }
   }
@@ -438,7 +523,7 @@ export default function BattleArena({ matchData, player, onMatchEnd, onBack }) {
     // Accuracy bonus: up to 200 pts
     // Health survival bonus: remaining HP * 2 (up to 200 pts)
     // Boss defeat bonus: 300 pts
-    let score = correctCount * 100 + Math.round(acc * 2) + Math.round(selfHp * 2);
+    let score = correctCount * 100 + Math.round(acc * 2) + Math.round(selfHp * 2) + participationScore;
     if (bossDefeated) {
       score += 300;
     }
@@ -456,10 +541,14 @@ export default function BattleArena({ matchData, player, onMatchEnd, onBack }) {
     }
 
     if (passed) {
+      setSelfAnim("victory");
+      setOpponentAnim("defeat");
       audioManager.playWin();
       triggerHeroDialogue(selfHero.dialogue.victory);
       addBattleLog(`VICTORY! ${selfHero.name} cleared the mission.`);
     } else {
+      setSelfAnim("defeat");
+      setOpponentAnim("victory");
       audioManager.playDefeat();
       triggerHeroDialogue(selfHero.dialogue.defeat);
       addBattleLog("DEFEAT! Minimum passing score not reached.");
@@ -475,6 +564,10 @@ export default function BattleArena({ matchData, player, onMatchEnd, onBack }) {
           userId: player.id,
           questionsCleared: correctCount,
           totalQuestions: totalQ,
+          skippedCount,
+          skippedQuestionIds: skippedIdsRef.current,
+          participationScore,
+          questionHistory: questionHistoryRef.current,
           accuracy: acc,
           score,
           passed,
@@ -529,14 +622,140 @@ export default function BattleArena({ matchData, player, onMatchEnd, onBack }) {
   }
 
   function submitCodeAnswer() {
-    if (locked || isRunningCode || !question) return;
+    if (locked || isRunningCode || submitted || !question) return;
+    // Prevent duplicate submissions / rewards on rapid repeated clicks
+    if (submittedIndicesRef.current.has(currentIndex) || skippedIndicesRef.current.has(currentIndex)) {
+      return;
+    }
+
+    const isCodeEmpty = !String(codeDraft || "").trim();
+    const isSocketMatch = Boolean(socket && socket.connected && roomCode && matchData?.mode !== "campaign");
+
+    // --- EMPTY CODE EDITOR: Automatically treat as SKIPPED (no error, no Judge0/execution) ---
+    if (isCodeEmpty) {
+      skippedIndicesRef.current.add(currentIndex);
+      submittedIndicesRef.current.add(currentIndex);
+      setLocked(true);
+      setSubmitted(true);
+      setCombo(0);
+      setSpeedRating("SKIPPED");
+      setTestCaseOutput(null);
+      audioManager.playClick();
+
+      const qId = question.id || `q_${currentIndex + 1}`;
+      const qTitle = question.title || question.question || `Round ${currentIndex + 1}`;
+
+      if (isSocketMatch) {
+        setRunResultBanner({
+          type: "skipped",
+          title: SKIP_NOTIFICATION_TEXT,
+          details: `+${SKIP_PARTICIPATION_SCORE} participation pts · +${SKIP_PARTICIPATION_XP} XP awarded.`
+        });
+        socket.emit("battle:answer", { roomCode, submittedCode: "", skipped: true }, (err) => {
+          if (err) {
+            setLocked(false);
+            setSubmitted(false);
+            skippedIndicesRef.current.delete(currentIndex);
+            submittedIndicesRef.current.delete(currentIndex);
+          }
+        });
+        return;
+      }
+
+      // Solo / Campaign local skip handling (participation points awarded exactly once per question)
+      const nextSkippedCount = skippedCount + 1;
+      const nextParticipationScore = participationScore + SKIP_PARTICIPATION_SCORE;
+      const nextParticipationXp = participationXp + SKIP_PARTICIPATION_XP;
+      setSkippedCount(nextSkippedCount);
+      setParticipationScore(nextParticipationScore);
+      setParticipationXp(nextParticipationXp);
+      setAnsweredCount((c) => c + 1);
+      skippedIdsRef.current = [...skippedIdsRef.current, qId];
+      questionHistoryRef.current = [
+        ...questionHistoryRef.current,
+        {
+          questionId: qId,
+          title: qTitle,
+          type: "code",
+          status: "SKIPPED",
+          pointsAwarded: SKIP_PARTICIPATION_SCORE,
+          xpAwarded: SKIP_PARTICIPATION_XP
+        }
+      ];
+
+      setRunResultBanner({
+        type: "skipped",
+        title: SKIP_NOTIFICATION_TEXT,
+        details: `+${SKIP_PARTICIPATION_SCORE} participation pts · +${SKIP_PARTICIPATION_XP} XP awarded. Moving to the next round…`
+      });
+      setLastResult({
+        isCorrect: false,
+        isSkipped: true,
+        explanation: SKIP_NOTIFICATION_TEXT
+      });
+      setRewardPopup({
+        coins: 0,
+        xp: SKIP_PARTICIPATION_XP,
+        message: `⏭️ Question Skipped! +${SKIP_PARTICIPATION_SCORE} pts · +${SKIP_PARTICIPATION_XP} XP`
+      });
+      setTimeout(() => setRewardPopup(null), 1800);
+      addBattleLog(`SKIPPED: "${qTitle}" — +${SKIP_PARTICIPATION_SCORE} participation pts (+${SKIP_PARTICIPATION_XP} XP).`);
+
+      skipAdvanceTimerRef.current = setTimeout(() => {
+        setLocked(false);
+        if (currentIndex < total - 1) {
+          setCurrentIndex((i) => i + 1);
+          setSelected(null);
+          setSubmitted(false);
+          setLastResult(null);
+          setTestCaseOutput(null);
+          setRunResultBanner(null);
+          setSpeedRating(null);
+        } else {
+          // Final round skipped — finish level with updated participation score & skipped records
+          const totalQ = total;
+          const acc = totalQ > 0 ? Math.round((correctCount / totalQ) * 100) : 0;
+          const bossDefeated = opponentHp <= 0;
+          let score = correctCount * 100 + Math.round(acc * 2) + Math.round(selfHp * 2) + nextParticipationScore;
+          if (bossDefeated) score += 300;
+          const targetPassingScore = matchData?.levelConfig?.passingScore || 400;
+          const passed = bossDefeated || acc >= 50 || correctCount >= Math.ceil(totalQ / 2) || score >= targetPassingScore;
+          if (!matchEndedRef.current) {
+            matchEndedRef.current = true;
+            onMatchEnd({
+              reason: "completed",
+              winnerSocketId: passed ? socket.id : "opponent",
+              bossDefeated,
+              passed,
+              players: [
+                {
+                  userId: player.id,
+                  questionsCleared: correctCount,
+                  totalQuestions: totalQ,
+                  skippedCount: nextSkippedCount,
+                  skippedQuestionIds: skippedIdsRef.current,
+                  participationScore: nextParticipationScore,
+                  questionHistory: questionHistoryRef.current,
+                  accuracy: acc,
+                  score,
+                  passed,
+                  bossDefeated,
+                  hp: selfHp
+                }
+              ]
+            });
+          }
+        }
+      }, 950);
+      return;
+    }
+
     setLocked(true);
     setRunResultBanner(null);
     audioManager.playClick();
 
-    const isSocketMatch = Boolean(socket && socket.connected && roomCode && matchData?.mode !== "campaign");
-
     if (isSocketMatch) {
+      submittedIndicesRef.current.add(currentIndex);
       setTestCaseOutput({
         status: "RUNNING",
         passed: false,
@@ -548,7 +767,12 @@ export default function BattleArena({ matchData, player, onMatchEnd, onBack }) {
         memory: "14.2 MB",
         time: "0.06s"
       });
-      socket.emit("battle:answer", { roomCode, submittedCode: codeDraft });
+      socket.emit("battle:answer", { roomCode, submittedCode: codeDraft }, (err) => {
+        if (err) {
+          submittedIndicesRef.current.delete(currentIndex);
+          setLocked(false);
+        }
+      });
       return;
     }
 
@@ -575,11 +799,25 @@ export default function BattleArena({ matchData, player, onMatchEnd, onBack }) {
 
       if (evalResult.passed) {
         // ONLY GIVE POINTS IF CODE IS GENUINELY CORRECT
+        submittedIndicesRef.current.add(currentIndex);
+        questionHistoryRef.current = [
+          ...questionHistoryRef.current,
+          {
+            questionId: question.id || `q_${currentIndex + 1}`,
+            title: question.title || `Round ${currentIndex + 1}`,
+            type: "code",
+            status: "CORRECT",
+            pointsAwarded: 100,
+            xpAwarded: 50
+          }
+        ];
         setSubmitted(true);
         setCorrectCount((c) => c + 1);
         setQuestionsCleared((q) => q + 1);
         setCombo((c) => c + 1);
         setOpponentHp(0); // Boss defeated on genuine successful code challenge!
+        setSelfAnim("victory");
+        setOpponentAnim("defeat");
         audioManager.playCorrect();
         audioManager.playReward();
         triggerLanguageVfx(language);
@@ -605,6 +843,7 @@ export default function BattleArena({ matchData, player, onMatchEnd, onBack }) {
         setCombo(0);
         // Boss counter-attacks for 15 damage
         setSelfHp((hp) => Math.max(0, hp - 15));
+        triggerClash("opponent");
         audioManager.playIncorrect();
 
         setRunResultBanner({
@@ -690,6 +929,14 @@ export default function BattleArena({ matchData, player, onMatchEnd, onBack }) {
         onBack={onBack}
         onFightStart={() => {
           setInPreLobby(false);
+          setSelfAnim("run");
+          setOpponentAnim("run");
+          setTimeout(() => {
+            if (!matchEndedRef.current) {
+              setSelfAnim("idle");
+              setOpponentAnim("idle");
+            }
+          }, 950);
           triggerHeroDialogue(selfHero.dialogue.matchStart);
           addBattleLog(`MATCH STARTED: ${selfHero.name} vs ${opponentHero.name}`);
         }}
@@ -860,6 +1107,18 @@ export default function BattleArena({ matchData, player, onMatchEnd, onBack }) {
           </div>
         </div>
       </div>
+
+      {/* Live 3D Fighters Arena Stage */}
+      <Character3DBattleStage
+        selfHeroId={selfHero.id}
+        opponentHeroId={opponentHero.id}
+        selfAnimation={selfAnim}
+        opponentAnimation={opponentAnim}
+        selfLabel={player?.username || "PLAYER"}
+        opponentLabel={vsAI ? "CYBER AI" : remoteOpponent?.username || "OPPONENT"}
+        height={196}
+        compact={true}
+      />
 
       {/* Main Grid: Question Area (Left) + Battle Event Log Ticker (Right) */}
       <div style={{ display: "grid", gridTemplateColumns: "1fr 280px", gap: 16 }}>
@@ -1063,14 +1322,43 @@ export default function BattleArena({ matchData, player, onMatchEnd, onBack }) {
                       display: "flex",
                       alignItems: "flex-start",
                       gap: 14,
-                      background: runResultBanner.type === "success" ? "rgba(34, 197, 94, 0.15)" : "rgba(239, 68, 68, 0.15)",
-                      border: runResultBanner.type === "success" ? "1px solid rgba(34, 197, 94, 0.6)" : "1px solid rgba(239, 68, 68, 0.6)",
-                      boxShadow: runResultBanner.type === "success" ? "0 0 20px rgba(34, 197, 94, 0.2)" : "0 0 20px rgba(239, 68, 68, 0.2)"
+                      background:
+                        runResultBanner.type === "success"
+                          ? "rgba(34, 197, 94, 0.15)"
+                          : runResultBanner.type === "skipped"
+                          ? "rgba(245, 158, 11, 0.15)"
+                          : "rgba(239, 68, 68, 0.15)",
+                      border:
+                        runResultBanner.type === "success"
+                          ? "1px solid rgba(34, 197, 94, 0.6)"
+                          : runResultBanner.type === "skipped"
+                          ? "1px solid rgba(245, 158, 11, 0.65)"
+                          : "1px solid rgba(239, 68, 68, 0.6)",
+                      boxShadow:
+                        runResultBanner.type === "success"
+                          ? "0 0 20px rgba(34, 197, 94, 0.2)"
+                          : runResultBanner.type === "skipped"
+                          ? "0 0 20px rgba(245, 158, 11, 0.2)"
+                          : "0 0 20px rgba(239, 68, 68, 0.2)"
                     }}
                   >
-                    <span style={{ fontSize: 22, lineHeight: 1 }}>{runResultBanner.type === "success" ? "✅" : "❌"}</span>
+                    <span style={{ fontSize: 22, lineHeight: 1 }}>
+                      {runResultBanner.type === "success" ? "✅" : runResultBanner.type === "skipped" ? "⏭️" : "❌"}
+                    </span>
                     <div style={{ flex: 1 }}>
-                      <div style={{ fontWeight: 800, fontSize: 14, color: runResultBanner.type === "success" ? "#86efac" : "#fca5a5", marginBottom: 3 }}>
+                      <div
+                        style={{
+                          fontWeight: 800,
+                          fontSize: 14,
+                          color:
+                            runResultBanner.type === "success"
+                              ? "#86efac"
+                              : runResultBanner.type === "skipped"
+                              ? "#fcd34d"
+                              : "#fca5a5",
+                          marginBottom: 3
+                        }}
+                      >
                         {runResultBanner.title}
                       </div>
                       <div style={{ fontSize: 12, color: "#e2e8f0", lineHeight: 1.5 }}>
@@ -1139,13 +1427,15 @@ export default function BattleArena({ matchData, player, onMatchEnd, onBack }) {
             )}
 
             {lastResult && (
-              <div className={`question-feedback ${lastResult.isCorrect ? "correct" : "incorrect"}`} style={{ marginTop: 16 }}>
+              <div className={`question-feedback ${lastResult.isCorrect ? "correct" : lastResult.isSkipped ? "skipped" : "incorrect"}`} style={{ marginTop: 16 }}>
                 <div style={{ fontSize: 16, fontWeight: 900, marginBottom: 4 }}>
                   {lastResult.isCorrect
                     ? "✅ CORRECT! Attack Executed."
+                    : lastResult.isSkipped
+                    ? `⏭️ ${SKIP_NOTIFICATION_TEXT}`
                     : `❌ INCORRECT! Correct Answer: ${lastResult.correctAnswer || (question.options ? question.options[lastResult.correctIndex] : "")}`}
                 </div>
-                {lastResult.explanation && (
+                {lastResult.explanation && !lastResult.isSkipped && (
                   <div style={{ fontSize: 13, color: "#cbd5e1", lineHeight: 1.5, fontFamily: "var(--font-mono)", maxWidth: 650, margin: "8px auto 0", background: "rgba(0, 0, 0, 0.4)", padding: "10px 14px", borderRadius: 8, borderLeft: `3px solid ${lastResult.isCorrect ? "var(--accent-green)" : "var(--accent-red)"}`, textAlign: "left" }}>
                     💡 <strong>Explanation:</strong> {lastResult.explanation}
                   </div>
@@ -1191,6 +1481,15 @@ export default function BattleArena({ matchData, player, onMatchEnd, onBack }) {
           <span className="metric-label">CLEARED</span>
           <span className="metric-val">{questionsCleared}</span>
         </div>
+        {skippedCount > 0 && (
+          <div className="hud-metric-pill" style={{ borderColor: "rgba(245, 158, 11, 0.55)" }}>
+            <span className="metric-icon">⏭️</span>
+            <span className="metric-label">SKIPPED</span>
+            <span className="metric-val" style={{ color: "#fcd34d" }}>
+              {skippedCount} (+{participationScore})
+            </span>
+          </div>
+        )}
       </div>
 
       {rewardPopup && (

@@ -15,6 +15,8 @@ const MCQ_DAMAGE = 12; // Base damage for MCQ
 const CODE_DAMAGE = 24; // Base damage for code questions
 const WRONG_SELF_DAMAGE = 6; // Damage taken for a wrong answer
 const HINT_COST = 50; // Arena coins charged per hint
+const SKIP_PARTICIPATION_SCORE = 25; // Participation score awarded once per skipped code question
+const SKIP_PARTICIPATION_XP = 15; // Participation XP awarded once per skipped code question
 
 // In-memory room store: { code: Room }
 const rooms = new Map();
@@ -34,6 +36,11 @@ function freshPlayerState(user) {
     currentIndex: 0,
     combo: 0,
     maxCombo: 0,
+    skippedCount: 0,
+    skippedQuestionIds: [],
+    participationScore: 0,
+    questionHistory: [],
+    processedIndices: new Set(),
     questionStartTime: Date.now(),
     finished: false,
     coins: typeof user.coins === "number" ? user.coins : 0
@@ -82,6 +89,17 @@ function startRoom(room) {
 
 function publicSeries(series) {
   return series.map(stripAnswer);
+}
+
+function publicPlayers(room) {
+  return Object.entries(room.players).map(([socketId, p]) => ({
+    socketId,
+    userId: p.userId || null,
+    username: p.username || "Guest",
+    heroId: p.heroId || "cyber-ninja",
+    isAI: !!p.isAI,
+    hp: p.hp
+  }));
 }
 
 function ack(callback, payload) {
@@ -161,7 +179,14 @@ export function registerMatchHandlers(io, socket) {
         socket.join(room.code);
         startRoom(room);
 
-        const payload = { roomCode: room.code, language: room.language, platform: room.platform, series: publicSeries(room.series), endsAt: room.endsAt };
+        const payload = {
+          roomCode: room.code,
+          language: room.language,
+          platform: room.platform,
+          series: publicSeries(room.series),
+          players: publicPlayers(room),
+          endsAt: room.endsAt
+        };
         io.to(room.code).emit("matchmaking:found", payload);
         io.to(room.code).emit("match:start", payload);
         return ack(callback, { status: "matched", ...payload });
@@ -215,9 +240,17 @@ export function registerMatchHandlers(io, socket) {
         language: room.language,
         platform: room.platform,
         series: publicSeries(room.series),
+        players: publicPlayers(room),
         endsAt: room.endsAt
       });
-      ack(callback, { roomCode, language: room.language, platform: room.platform, series: publicSeries(room.series), endsAt: room.endsAt });
+      ack(callback, {
+        roomCode,
+        language: room.language,
+        platform: room.platform,
+        series: publicSeries(room.series),
+        players: publicPlayers(room),
+        endsAt: room.endsAt
+      });
     } catch (error) {
       errorAck(callback, "server_error", error.message || "Unable to join room");
     }
@@ -236,11 +269,19 @@ export function registerMatchHandlers(io, socket) {
         vsAI: true,
         platform
       });
-      room.players["AI_BOT"] = freshPlayerState({ username: `Cyber AI Bot (Lvl ${room.level.level})`, heroId: "gojo", isAI: true });
+      room.players["AI_BOT"] = freshPlayerState({ username: `Cyber AI Bot (Lvl ${room.level.level})`, heroId: "ai-warrior", isAI: true });
       socket.join(room.code);
       startRoom(room);
 
-      ack(callback, { roomCode: room.code, language: chosen, platform: room.platform, level: room.level, series: publicSeries(room.series), endsAt: room.endsAt });
+      ack(callback, {
+        roomCode: room.code,
+        language: chosen,
+        platform: room.platform,
+        level: room.level,
+        series: publicSeries(room.series),
+        players: publicPlayers(room),
+        endsAt: room.endsAt
+      });
       runAiOpponent(io, room, socket.id);
     } catch (error) {
       errorAck(callback, "server_error", error.message || "Unable to start AI practice");
@@ -339,7 +380,7 @@ export function registerMatchHandlers(io, socket) {
   });
 
   // --- Submit answer ---
-  socket.on("battle:answer", ({ roomCode, selectedIndex, submittedCode }, callback) => {
+  socket.on("battle:answer", ({ roomCode, selectedIndex, submittedCode, skipped }, callback) => {
     try {
       const room = rooms.get(roomCode);
       if (!room || room.status !== "active") return errorAck(callback, "match_not_active", "Match not active");
@@ -350,24 +391,44 @@ export function registerMatchHandlers(io, socket) {
       const question = room.series[idx];
       if (!question) return errorAck(callback, "no_question", "No question available to answer");
 
+      // Idempotency guard: prevent duplicate rewards on repeated Submit clicks for the same round
+      if (!player.processedIndices) player.processedIndices = new Set();
+      if (player.processedIndices.has(idx)) {
+        return errorAck(callback, "already_submitted", "This question has already been submitted.");
+      }
+
       // Mobile Question Enforcement (Requirement 13 & 15): Mobile matches MUST ONLY support MCQ
       if (room.platform === "mobile" && question.type !== "mcq") {
         return errorAck(callback, "mobile_mcq_only", "Mobile matches only support MCQ questions.");
       }
 
+      player.processedIndices.add(idx);
       const elapsedMs = Date.now() - (player.questionStartTime || Date.now());
       player.questionStartTime = Date.now();
 
+      // Empty code submission (or explicit skip flag) is treated as a SKIPPED question
+      const isCodeQuestion = question.type === "code";
+      const isSkipped = isCodeQuestion && (skipped === true || !String(submittedCode || "").trim());
+
       let isCorrect = false;
-      if (question.type === "mcq") {
-        isCorrect = selectedIndex === question.correctIndex;
-      } else {
-        const grade = gradeCodeAnswer(question, submittedCode);
-        isCorrect = grade.correct;
+      if (!isSkipped) {
+        if (question.type === "mcq") {
+          isCorrect = selectedIndex === question.correctIndex;
+        } else {
+          // Do NOT call gradeCodeAnswer / Judge0 for skipped questions
+          const grade = gradeCodeAnswer(question, submittedCode);
+          isCorrect = grade.correct;
+        }
       }
 
       player.answeredCount += 1;
-      if (isCorrect) {
+      if (isSkipped) {
+        player.skippedCount = (player.skippedCount || 0) + 1;
+        if (!Array.isArray(player.skippedQuestionIds)) player.skippedQuestionIds = [];
+        player.skippedQuestionIds.push(question.id || `q_${idx + 1}`);
+        player.participationScore = (player.participationScore || 0) + SKIP_PARTICIPATION_SCORE;
+        player.combo = 0;
+      } else if (isCorrect) {
         player.correctCount += 1;
         player.questionsCleared += 1;
         player.combo += 1;
@@ -376,12 +437,24 @@ export function registerMatchHandlers(io, socket) {
         player.combo = 0;
       }
 
-      const evalResult = evaluateSpeedAndDamage({
-        elapsedMs,
-        isCorrect,
+      if (!Array.isArray(player.questionHistory)) player.questionHistory = [];
+      player.questionHistory.push({
+        questionId: question.id || `q_${idx + 1}`,
+        title: question.title || question.question || `Round ${idx + 1}`,
         type: question.type,
-        combo: player.combo
+        status: isSkipped ? "SKIPPED" : isCorrect ? "CORRECT" : "INCORRECT",
+        pointsAwarded: isSkipped ? SKIP_PARTICIPATION_SCORE : isCorrect ? 100 : 0,
+        xpAwarded: isSkipped ? SKIP_PARTICIPATION_XP : isCorrect ? 50 + player.combo * 10 : 10
       });
+
+      const evalResult = isSkipped
+        ? { isCorrect: false, speedRating: "SKIPPED", damageDealt: 0, isCritical: false, comboMultiplier: 1.0 }
+        : evaluateSpeedAndDamage({
+            elapsedMs,
+            isCorrect,
+            type: question.type,
+            combo: player.combo
+          });
 
       const opponentSocketId = Object.keys(room.players).find((id) => id !== socket.id);
       const opponent = opponentSocketId ? room.players[opponentSocketId] : null;
@@ -391,7 +464,7 @@ export function registerMatchHandlers(io, socket) {
           opponent.hp = Math.max(0, opponent.hp - evalResult.damageDealt);
         }
         player.hp = Math.min(100, player.hp + 4);
-      } else {
+      } else if (!isSkipped) {
         player.hp = Math.max(0, player.hp - WRONG_SELF_DAMAGE);
       }
 
@@ -406,11 +479,17 @@ export function registerMatchHandlers(io, socket) {
       const progressPayload = {
         socketId: socket.id,
         isCorrect,
+        isSkipped,
+        status: isSkipped ? "SKIPPED" : isCorrect ? "CORRECT" : "INCORRECT",
         correctIndex: question.type === "mcq" ? question.correctIndex : null,
         correctAnswer: question.type === "mcq" ? question.correctAnswer : null,
-        explanation: question.explanation || "",
+        explanation: isSkipped
+          ? "Question Skipped! Participation points awarded."
+          : question.explanation || "",
         questionsCleared: player.questionsCleared,
         totalQuestions: room.series.length,
+        skippedCount: player.skippedCount || 0,
+        participationScore: player.participationScore || 0,
         accuracy,
         hp: player.hp,
         opponentHp: opponent?.hp ?? null,
@@ -421,7 +500,14 @@ export function registerMatchHandlers(io, socket) {
         maxCombo: player.maxCombo,
         nextIndex: player.currentIndex,
         finished: player.finished,
-        rewards: isCorrect
+        rewards: isSkipped
+          ? {
+              coins: 0,
+              xp: SKIP_PARTICIPATION_XP,
+              score: SKIP_PARTICIPATION_SCORE,
+              message: "Question Skipped! Participation points awarded."
+            }
+          : isCorrect
           ? { coins: 25 + player.combo * 5, xp: 50 + player.combo * 10 }
           : { coins: 0, xp: 10 }
       };
@@ -565,7 +651,7 @@ async function finishMatch(io, room) {
     const currentElo = currUser?.elo ?? 1000;
     const eloDelta = results.length > 1 ? calculateEloDelta(currentElo, opponentElo, didWin) : 0;
     const coinsEarned = r.correctCount * 25 + (didWin ? 100 : 20);
-    const xpEarned = r.correctCount * 50 + (didWin ? 150 : 30);
+    const xpEarned = r.correctCount * 50 + (r.skippedCount || 0) * SKIP_PARTICIPATION_XP + (didWin ? 150 : 30);
 
     r.eloDelta = eloDelta;
     r.coinsEarned = coinsEarned;
@@ -586,6 +672,10 @@ async function finishMatch(io, room) {
       levelName: room.level?.name || "Level 1: Novice",
       questionsCleared: r.questionsCleared,
       totalQuestions: room.series.length,
+      skippedCount: r.skippedCount || 0,
+      skippedQuestionIds: r.skippedQuestionIds || [],
+      participationScore: r.participationScore || 0,
+      questionHistory: r.questionHistory || [],
       allPlayers: results
     });
 

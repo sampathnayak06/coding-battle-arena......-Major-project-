@@ -5,7 +5,7 @@ import QRCodeModal from "./QRCodeModal.jsx";
 import TopThreeDotMenu from "./TopThreeDotMenu.jsx";
 import audioManager from "../services/audioManager.js";
 
-export default function TopTaskbar({ player, connected, onHomeClick, onLogout, onOpenAssist, onOpenHistory, onOpenTheme, onOpenSettings }) {
+export default function TopTaskbar({ player, connected, onHomeClick, onLogout, onOpenAssist, onOpenHistory, onOpenTheme, onOpenSettings, onProfileUpdate }) {
   const [showProfile, setShowProfile] = useState(false);
   const [showQRModal, setShowQRModal] = useState(false);
 
@@ -87,6 +87,7 @@ export default function TopTaskbar({ player, connected, onHomeClick, onLogout, o
           profile={player}
           onClose={() => setShowProfile(false)}
           onLogout={onLogout}
+          onCharacterSaved={(updated) => onProfileUpdate?.(updated)}
         />
       )}
 

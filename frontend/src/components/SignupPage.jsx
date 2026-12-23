@@ -1,18 +1,23 @@
 import { useState, useEffect } from "react";
-import { signup, sendSignupCode, setToken } from "../api.js";
+import { GoogleLogin } from "@react-oauth/google";
+import { signup, sendSignupCode, googleLogin, fetchGoogleAuthStatus, setToken } from "../api.js";
 import { reconnectSocketWithAuth } from "../socket.js";
 import { animeHeroes, getHeroById } from "../data/animeData.js";
 import audioManager from "../services/audioManager.js";
+import Character3DViewer from "./Character3DViewer.jsx";
+import { CHARACTER_ANIMATIONS } from "../three/characterAssets.js";
 
-export default function SignupPage({ onAuthed, onSwitchToLogin }) {
+export default function SignupPage({ onAuthed, onSwitchToLogin, onCancel, googleOAuthConfigured = false }) {
   const [username, setUsername] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [heroId, setHeroId] = useState("kairo");
+  const [heroId, setHeroId] = useState("cyber-ninja");
+  const [previewAnim, setPreviewAnim] = useState("idle");
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState("");
   const [successMsg, setSuccessMsg] = useState("");
   const [loading, setLoading] = useState(false);
+  const [backendGoogleReady, setBackendGoogleReady] = useState(null);
 
   // Email verification step state
   const [isVerifying, setIsVerifying] = useState(false);
@@ -21,6 +26,42 @@ export default function SignupPage({ onAuthed, onSwitchToLogin }) {
   const [countdown, setCountdown] = useState(0);
 
   const selectedHero = getHeroById(heroId);
+  const isGoogleReady = Boolean(googleOAuthConfigured && backendGoogleReady === true);
+
+  useEffect(() => {
+    let active = true;
+    fetchGoogleAuthStatus()
+      .then((res) => {
+        if (active) setBackendGoogleReady(Boolean(res?.configured));
+      })
+      .catch(() => {
+        if (active) setBackendGoogleReady(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  async function handleGoogleSignup(credentialResponse) {
+    const credential = credentialResponse?.credential;
+    setError("");
+    setSuccessMsg("");
+    if (!credential) {
+      setError("Google Sign-In did not return a valid credential.");
+      return;
+    }
+    setLoading(true);
+    try {
+      const res = await googleLogin({ credential, heroId });
+      setToken(res.token, true);
+      reconnectSocketWithAuth();
+      setSuccessMsg(res.message || `Welcome, ${res.user?.username}!`);
+      setTimeout(() => onAuthed(res.user), 550);
+    } catch (err) {
+      setError(err.message || "Google registration failed.");
+      setLoading(false);
+    }
+  }
 
   // Resend cooldown timer
   useEffect(() => {
@@ -123,168 +164,229 @@ export default function SignupPage({ onAuthed, onSwitchToLogin }) {
   return (
     <div className="auth-shell">
       {!isVerifying ? (
-        <form className="auth-card glass-panel auth-card-wide" onSubmit={handleRequestCode} style={{ maxWidth: 880 }}>
-          <div className="auth-brand">
-            <span className="navbar-brand-mark">⚔️</span>
-            <span>CODING BATTLE ARENA</span>
+        <form className="auth-card glass-panel auth-card-wide auth-signup-card" onSubmit={handleRequestCode} noValidate>
+          <div className="auth-signup-header">
+            <div>
+              <div className="auth-brand" style={{ marginBottom: 4 }}>
+                <span className="navbar-brand-mark">⚔️</span>
+                <span>CODING BATTLE ARENA</span>
+              </div>
+              <h2 className="auth-title">Create Your Account &amp; Choose a Fighter</h2>
+              <p className="auth-subtitle" style={{ marginBottom: 0 }}>
+                Register with a verified email, preview all six 3D fighters, and step into the arena.
+              </p>
+            </div>
           </div>
-          <h2 className="auth-title">Select Your Cyberpunk Champion</h2>
-          <p className="auth-subtitle">Pick your main character, inspect their combat matrix, and step into the esports arena.</p>
 
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 24, marginBottom: 24 }}>
-            {/* Account Credentials */}
-            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-              <div>
-                <label className="auth-label">Codename / Username</label>
+          {isGoogleReady && (
+            <div style={{ margin: "10px 0 6px" }}>
+              <div className="auth-google-btn-wrap">
+                <GoogleLogin
+                  onSuccess={handleGoogleSignup}
+                  onError={() => setError("Google Sign-Up was cancelled or failed.")}
+                  theme="filled_black"
+                  size="large"
+                  shape="rectangular"
+                  text="signup_with"
+                  width="360"
+                />
+              </div>
+              <div className="auth-divider"><span>OR REGISTER WITH EMAIL</span></div>
+            </div>
+          )}
+
+          <div className="auth-signup-grid">
+            {/* Left Column: Account Credentials + 6-Fighter Picker */}
+            <div className="auth-signup-left">
+              <div className="auth-field">
+                <label className="auth-label" htmlFor="signup-username">Codename / Username</label>
                 <input
+                  id="signup-username"
                   className="auth-input"
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
                   placeholder="CyberNetrunner_99"
+                  autoComplete="username"
                   autoFocus
                   required
                 />
               </div>
 
-              <div>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                  <label className="auth-label" style={{ margin: "12px 0 6px" }}>Real Email Address</label>
-                  <span style={{ fontSize: 10, color: "var(--neon-cyan)", fontWeight: 700 }}>GOOGLE MAIL VERIFIED</span>
+              <div className="auth-field">
+                <div className="auth-label-row">
+                  <label className="auth-label" htmlFor="signup-email">Real Email Address</label>
+                  <span className="auth-verified-tag">EMAIL VERIFIED</span>
                 </div>
                 <input
+                  id="signup-email"
                   className="auth-input"
                   type="email"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="you@gmail.com"
+                  autoComplete="email"
                   required
                 />
-                <span style={{ display: "block", fontSize: 11, color: "var(--text-dim)", marginTop: 4 }}>
-                  🛡️ Real email required: A 6-digit verification code will be sent to confirm ownership.
+                <span className="auth-helper-text">
+                  🛡️ A 6-digit verification code will be sent to confirm ownership.
                 </span>
               </div>
 
-              <div>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                  <label className="auth-label" style={{ margin: "12px 0 6px" }}>Access Passcode</label>
+              <div className="auth-field">
+                <label className="auth-label" htmlFor="signup-password">Access Passcode</label>
+                <div className="auth-password-wrap">
+                  <input
+                    id="signup-password"
+                    className="auth-input auth-input-pw"
+                    type={showPassword ? "text" : "password"}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="At least 4 characters"
+                    autoComplete="new-password"
+                    required
+                  />
                   <button
                     type="button"
-                    className="auth-link"
-                    style={{ fontSize: 11, fontWeight: "600", cursor: "pointer", border: "none", background: "none" }}
+                    className="auth-pw-toggle"
                     onClick={() => setShowPassword(!showPassword)}
+                    aria-label={showPassword ? "Hide password" : "Show password"}
                   >
                     {showPassword ? "HIDE" : "SHOW"}
                   </button>
                 </div>
-                <input
-                  className="auth-input"
-                  type={showPassword ? "text" : "password"}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="At least 4 characters"
-                  required
-                />
               </div>
 
-              {/* Character Selector Grid */}
-              <label className="auth-label" style={{ marginTop: 8 }}>Select Character</label>
-              <div className="hero-picker" style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 8 }}>
-                {animeHeroes.map((h) => {
-                  const isSelected = selectedHero.id === h.id;
-                  return (
-                    <button
-                      type="button"
-                      key={h.id}
-                      className={`hero-picker-item ${isSelected ? "selected" : ""}`}
-                      style={{
-                        "--hero-color": h.color,
-                        borderColor: isSelected ? h.color : "rgba(255, 255, 255, 0.1)",
-                        background: isSelected ? `${h.color}25` : "rgba(0, 0, 0, 0.4)",
-                        padding: "10px 4px",
-                        borderRadius: 10,
-                        cursor: "pointer",
-                        transform: isSelected ? "scale(1.06)" : "scale(1)",
-                        transition: "all 0.2s cubic-bezier(0.175, 0.885, 0.32, 1.275)"
-                      }}
-                      onClick={() => handleSelectHero(h.id)}
-                    >
-                      <span style={{ fontSize: 24, display: "block", filter: `drop-shadow(0 0 8px ${h.glow})` }}>{h.emoji}</span>
-                      <span style={{ fontSize: 11, fontWeight: 800, color: isSelected ? h.color : "#fff", display: "block", marginTop: 4 }}>
-                        {h.name}
-                      </span>
-                    </button>
-                  );
-                })}
+              {/* Character Selector Grid (6 3D Characters) */}
+              <div className="auth-field">
+                <label className="auth-label">Select 3D Character</label>
+                <div className="hero-picker auth-signup-picker">
+                  {animeHeroes.map((h) => {
+                    const isSelected = selectedHero.id === h.id;
+                    return (
+                      <button
+                        type="button"
+                        key={h.id}
+                        className={`hero-picker-item ${isSelected ? "selected" : ""}`}
+                        style={{
+                          "--hero-color": h.color,
+                          borderColor: isSelected ? h.color : "rgba(255, 255, 255, 0.1)",
+                          background: isSelected ? `${h.color}25` : "rgba(0, 0, 0, 0.42)",
+                          padding: "10px 6px",
+                          borderRadius: 10,
+                          cursor: "pointer",
+                          transform: isSelected ? "scale(1.03)" : "scale(1)",
+                          transition: "all 0.2s cubic-bezier(0.175, 0.885, 0.32, 1.275)"
+                        }}
+                        onClick={() => {
+                          handleSelectHero(h.id);
+                          setPreviewAnim("idle");
+                        }}
+                      >
+                        <span style={{ fontSize: 22, display: "block", filter: `drop-shadow(0 0 8px ${h.glow})` }}>{h.emoji}</span>
+                        <span style={{ fontSize: 10.5, fontWeight: 800, color: isSelected ? h.color : "#fff", display: "block", marginTop: 3 }}>
+                          {h.name}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             </div>
 
-            {/* Selected Character Preview Panel */}
+            {/* Selected Character Interactive 3D Preview Panel */}
             <div
               className="glass-panel"
               style={{
-                padding: 20,
+                padding: 16,
                 borderRadius: 16,
                 border: `2px solid ${selectedHero.color}`,
                 boxShadow: `0 0 24px ${selectedHero.glow}30`,
                 background: `linear-gradient(180deg, ${selectedHero.color}15, rgba(0, 0, 0, 0.6))`,
                 display: "flex",
                 flexDirection: "column",
-                justifyContent: "space-between"
+                justifyContent: "space-between",
+                gap: 10
               }}
             >
               <div>
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
                   <span style={{ fontSize: 11, fontWeight: 900, background: selectedHero.color, color: "#000", padding: "2px 8px", borderRadius: 6 }}>
-                    {selectedHero.rank} · LEVEL {selectedHero.level}
+                    {selectedHero.rank} · 3D READY
                   </span>
-                  <span style={{ fontSize: 28 }}>{selectedHero.emoji}</span>
+                  <span style={{ fontSize: 12, fontWeight: 700, color: "var(--text-dim)" }}>{selectedHero.title}</span>
                 </div>
 
-                <h3 style={{ margin: "8px 0 2px 0", fontSize: 22, color: selectedHero.color }}>{selectedHero.name}</h3>
-                <div style={{ fontSize: 12, fontWeight: 700, color: "var(--text-dim)", marginBottom: 12 }}>{selectedHero.title}</div>
-                <p style={{ fontSize: 11, color: "var(--text-primary)", lineHeight: 1.4, margin: "0 0 12px 0" }}>{selectedHero.description}</p>
+                <h3 style={{ margin: "6px 0 4px 0", fontSize: 20, color: selectedHero.color }}>{selectedHero.name}</h3>
+                <p style={{ fontSize: 11.5, color: "var(--text-primary)", lineHeight: 1.35, margin: "0 0 8px 0" }}>{selectedHero.shortDescription}</p>
+
+                <Character3DViewer
+                  characterId={selectedHero.id}
+                  animation={previewAnim}
+                  height={230}
+                  interactive={true}
+                  autoRotate={previewAnim === "idle"}
+                  showPedestal={true}
+                  cameraDistance={4.15}
+                />
+
+                <div className="char-anim-bar compact" style={{ marginTop: 8 }}>
+                  {CHARACTER_ANIMATIONS.map((anim) => (
+                    <button
+                      key={anim}
+                      type="button"
+                      className={`char-anim-btn ${previewAnim === anim ? "active" : ""}`}
+                      onClick={() => setPreviewAnim(anim)}
+                    >
+                      {anim[0].toUpperCase() + anim.slice(1)}
+                    </button>
+                  ))}
+                </div>
 
                 {/* Combat Matrix Stats */}
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 14 }}>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6, marginTop: 10 }}>
                   {Object.entries(selectedHero.stats).map(([stat, val]) => (
-                    <div key={stat} style={{ background: "rgba(0, 0, 0, 0.4)", padding: "6px 8px", borderRadius: 6, border: "1px solid rgba(255, 255, 255, 0.05)" }}>
-                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: 10, fontWeight: 800, color: "var(--text-dim)" }}>
+                    <div key={stat} style={{ background: "rgba(0, 0, 0, 0.4)", padding: "5px 8px", borderRadius: 6, border: "1px solid rgba(255, 255, 255, 0.05)" }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: 9.5, fontWeight: 800, color: "var(--text-dim)" }}>
                         <span>{stat.toUpperCase()}</span>
                         <span>{val}</span>
                       </div>
-                      <div style={{ height: 4, background: "rgba(255, 255, 255, 0.1)", borderRadius: 999, overflow: "hidden", marginTop: 4 }}>
+                      <div style={{ height: 4, background: "rgba(255, 255, 255, 0.1)", borderRadius: 999, overflow: "hidden", marginTop: 3 }}>
                         <div style={{ width: `${val}%`, height: "100%", background: selectedHero.color }} />
                       </div>
                     </div>
                   ))}
                 </div>
-
-                {/* Abilities Showcase */}
-                <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 11 }}>
-                  <div style={{ background: "rgba(0, 0, 0, 0.4)", padding: 8, borderRadius: 6, borderLeft: `3px solid ${selectedHero.color}` }}>
-                    <strong style={{ color: selectedHero.color }}>PASSIVE: </strong>{selectedHero.passive}
-                  </div>
-                  <div style={{ background: "rgba(0, 0, 0, 0.4)", padding: 8, borderRadius: 6, borderLeft: "3px solid #00e5ff" }}>
-                    <strong style={{ color: "#00e5ff" }}>ABILITY: </strong>{selectedHero.ability}
-                  </div>
-                  <div style={{ background: "rgba(0, 0, 0, 0.4)", padding: 8, borderRadius: 6, borderLeft: "3px solid #ff2e88" }}>
-                    <strong style={{ color: "#ff2e88" }}>ULTIMATE: </strong>{selectedHero.ultimate}
-                  </div>
-                </div>
               </div>
 
-              <div style={{ marginTop: 12, fontSize: 11, fontStyle: "italic", color: "var(--text-dim)", textAlign: "center" }}>
+              <div style={{ fontSize: 11, fontStyle: "italic", color: "var(--text-dim)", textAlign: "center" }}>
                 "{selectedHero.dialogue.matchStart}"
               </div>
             </div>
           </div>
 
-          {error && <div className="auth-error">{error}</div>}
-          {successMsg && <div className="auth-success">{successMsg}</div>}
+          {error && <div className="auth-error" role="alert">⚠️ {error}</div>}
+          {successMsg && <div className="auth-success" role="status">✅ {successMsg}</div>}
 
-          <button className="btn btn-start auth-submit" type="submit" disabled={loading} style={{ background: `linear-gradient(90deg, ${selectedHero.color}, #9d4edd)` }}>
-            {loading ? "VERIFYING EMAIL & DISPATCHING CODE…" : `📨 VERIFY EMAIL & SELECT ${selectedHero.name}`}
-          </button>
+          <div className="auth-actions-row">
+            <button
+              type="button"
+              className="btn btn-ghost auth-cancel-btn"
+              onClick={onCancel || onSwitchToLogin}
+              disabled={loading}
+            >
+              Cancel
+            </button>
+            <button className="btn btn-start auth-submit" type="submit" disabled={loading} style={{ background: `linear-gradient(90deg, ${selectedHero.color}, #9d4edd)` }}>
+              {loading ? (
+                <span className="auth-btn-loading">
+                  <span className="auth-spinner" aria-hidden="true" />
+                  DISPATCHING CODE…
+                </span>
+              ) : (
+                `📨 VERIFY EMAIL & SELECT ${selectedHero.name}`
+              )}
+            </button>
+          </div>
 
           <p className="auth-switch">
             Already registered?{" "}
@@ -336,17 +438,39 @@ export default function SignupPage({ onAuthed, onSwitchToLogin }) {
             required
           />
 
-          {error && <div className="auth-error">{error}</div>}
-          {successMsg && <div className="auth-success">{successMsg}</div>}
+          {error && <div className="auth-error" role="alert">⚠️ {error}</div>}
+          {successMsg && <div className="auth-success" role="status">✅ {successMsg}</div>}
 
-          <button
-            className="btn btn-start auth-submit"
-            type="submit"
-            disabled={loading}
-            style={{ background: `linear-gradient(90deg, ${selectedHero.color}, #00e5ff)` }}
-          >
-            {loading ? "INITIALIZING CHAMPION…" : `⚔️ ACTIVATE ${selectedHero.name} & ENTER ARENA`}
-          </button>
+          <div className="auth-actions-row">
+            <button
+              type="button"
+              className="btn btn-ghost auth-cancel-btn"
+              onClick={() => {
+                setIsVerifying(false);
+                setVerificationCode("");
+                setError("");
+                setSuccessMsg("");
+              }}
+              disabled={loading}
+            >
+              Cancel
+            </button>
+            <button
+              className="btn btn-start auth-submit"
+              type="submit"
+              disabled={loading}
+              style={{ background: `linear-gradient(90deg, ${selectedHero.color}, #00e5ff)` }}
+            >
+              {loading ? (
+                <span className="auth-btn-loading">
+                  <span className="auth-spinner" aria-hidden="true" />
+                  INITIALIZING…
+                </span>
+              ) : (
+                `⚔️ ACTIVATE ${selectedHero.name}`
+              )}
+            </button>
+          </div>
 
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 14 }}>
             <button

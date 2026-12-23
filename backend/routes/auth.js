@@ -1,9 +1,11 @@
 import { Router } from "express";
+import { OAuth2Client } from "google-auth-library";
 import {
   createUser,
   createSession,
   findUserByUsername,
   findUserByEmail,
+  findOrCreateGoogleUser,
   hashPassword,
   getUserByToken,
   publicUser,
@@ -12,10 +14,99 @@ import {
   verifyAndConsumeCode,
   maskEmail
 } from "../data/authStore.js";
-import { animeHeroes } from "../data/animeData.js";
+import { animeHeroes, resolveHeroId } from "../data/animeData.js";
 import { validateEmail } from "../services/emailValidator.js";
 
 const router = Router();
+
+function getGoogleClientId() {
+  const id = (process.env.GOOGLE_CLIENT_ID || "").trim();
+  if (!id || id.includes("your_google_client_id")) return "";
+  return id;
+}
+
+/**
+ * Returns whether Google OAuth is configured on the backend.
+ * Never exposes any client secrets.
+ */
+router.get("/google/status", (req, res) => {
+  const configured = Boolean(getGoogleClientId());
+  res.json({
+    configured,
+    requiredEnvVars: ["GOOGLE_CLIENT_ID", "VITE_GOOGLE_CLIENT_ID"]
+  });
+});
+
+/**
+ * Real Google OAuth Sign-In / Sign-Up endpoint.
+ * Verifies the Google Identity Services ID token cryptographically on the backend,
+ * links to an existing account safely if email matches, or creates a new account.
+ * Never stores Google passwords.
+ */
+router.post("/google", async (req, res) => {
+  try {
+    const clientId = getGoogleClientId();
+    if (!clientId) {
+      return res.status(503).json({
+        error: "Google Sign-In is not configured on the server yet. Set GOOGLE_CLIENT_ID in backend/.env and VITE_GOOGLE_CLIENT_ID in frontend/.env.",
+        code: "GOOGLE_OAUTH_NOT_CONFIGURED",
+        requiredEnvVars: ["GOOGLE_CLIENT_ID", "VITE_GOOGLE_CLIENT_ID"]
+      });
+    }
+
+    const credential = typeof req.body.credential === "string" ? req.body.credential.trim() : "";
+    if (!credential) {
+      return res.status(400).json({ error: "Missing Google ID token credential." });
+    }
+
+    const client = new OAuth2Client(clientId);
+    let ticket;
+    try {
+      ticket = await client.verifyIdToken({
+        idToken: credential,
+        audience: clientId
+      });
+    } catch (verifyErr) {
+      console.error("[auth] Google token verification failed:", verifyErr.message);
+      return res.status(401).json({ error: "Invalid or expired Google credentials. Please try signing in again." });
+    }
+
+    const payload = ticket.getPayload();
+    if (!payload || !payload.sub || !payload.email) {
+      return res.status(401).json({ error: "Google token did not include required account information." });
+    }
+
+    if (payload.email_verified !== true) {
+      return res.status(403).json({ error: "Your Google account email is not verified by Google." });
+    }
+
+    const heroId = resolveHeroId(req.body.heroId || "cyber-ninja");
+    const { user, isNewUser, linkedExistingAccount } = await findOrCreateGoogleUser({
+      googleId: payload.sub,
+      email: payload.email,
+      name: payload.name || payload.given_name || "",
+      heroId
+    });
+
+    const token = await createSession(user.id);
+    const message = isNewUser
+      ? `Welcome to the Arena, ${user.username}! Account created with Google.`
+      : linkedExistingAccount
+      ? `Welcome back, ${user.username}! Google Sign-In linked to your existing account.`
+      : `Welcome back, ${user.username}! Signed in with Google.`;
+
+    res.json({
+      token,
+      user: publicUser(user),
+      isNewUser,
+      linkedExistingAccount,
+      message
+    });
+  } catch (err) {
+    console.error("[auth] google login error:", err);
+    res.status(500).json({ error: err.message || "Google authentication failed." });
+  }
+});
 
 export async function requireAuth(req, res, next) {
   try {
@@ -142,12 +233,12 @@ router.post("/signup", async (req, res) => {
       type: "signup"
     });
 
-    const validHero = animeHeroes.some((h) => h.id === heroId);
+    const resolvedHeroId = resolveHeroId(heroId || "cyber-ninja");
     const user = await createUser({
       username: cleanUsername,
       email: cleanEmail,
       password: cleanPassword,
-      heroId: validHero ? heroId : "kairo"
+      heroId: resolvedHeroId
     });
 
     const token = await createSession(user.id);
@@ -165,12 +256,22 @@ router.post("/login", async (req, res) => {
     const cleanPassword = typeof req.body.password === "string" ? req.body.password.trim() : "";
 
     if (!cleanUsername || !cleanPassword) {
-      return res.status(400).json({ error: "Username and password are required." });
+      return res.status(400).json({ error: "Username/email and password are required." });
     }
 
     const user = (await findUserByUsername(cleanUsername)) || (await findUserByEmail(cleanUsername));
-    if (!user || user.passwordHash !== hashPassword(cleanPassword)) {
-      return res.status(401).json({ error: "Invalid username or password." });
+    if (!user) {
+      return res.status(401).json({ error: "Invalid email/username or password." });
+    }
+
+    if (!user.passwordHash) {
+      return res.status(401).json({
+        error: "This account uses Google Sign-In and does not have a password yet. Sign in with Google or use Forgot Password to set one."
+      });
+    }
+
+    if (user.passwordHash !== hashPassword(cleanPassword)) {
+      return res.status(401).json({ error: "Invalid email/username or password." });
     }
 
     const token = await createSession(user.id);

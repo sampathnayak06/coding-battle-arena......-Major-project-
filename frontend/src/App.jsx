@@ -25,7 +25,7 @@ import { socket, reconnectSocketWithAuth } from "./socket.js";
 import ControlsHUD from "./components/ControlsHUD.jsx";
 import { getLevelQuestions } from "./data/campaignCurriculum.js";
 
-export default function App() {
+export default function App({ googleOAuthConfigured = false }) {
   const [authUser, setAuthUser] = useState(null);
   const [authChecked, setAuthChecked] = useState(false);
   const [authView, setAuthView] = useState("login"); // login | signup
@@ -184,12 +184,22 @@ export default function App() {
         if (res.level) effectiveConfig = res.level;
       }
     } catch (err) {
+      const msg = String(err?.message || "");
+      if (msg.toLowerCase().includes("question pool exhausted") || msg.toLowerCase().includes("is locked")) {
+        window.alert(msg);
+        return;
+      }
       console.warn("[App] fetchLevelDetails fallback to client curriculum:", err);
     }
 
-    // Always guarantee distinct, rich questions for this exact level & language
+    // Randomized client fallback only when backend could not supply the pool (never recycles other levels)
     if (!levelSeries || levelSeries.length === 0) {
-      levelSeries = getLevelQuestions(levelId, lang);
+      try {
+        levelSeries = getLevelQuestions(levelId, lang, { strict: true, randomize: true });
+      } catch (poolErr) {
+        window.alert(poolErr.message || `No unique questions available for Level ${levelId} (${lang.toUpperCase()}).`);
+        return;
+      }
     }
 
     setCampaignLevelConfig(effectiveConfig);
@@ -205,6 +215,8 @@ export default function App() {
       campaignLevelId: levelId
     });
     setStickyPanel(null);
+    window.scrollTo({ top: 0, behavior: "smooth" });
+    document.documentElement.scrollTo?.({ top: 0, behavior: "smooth" });
   }
 
   // Next campaign level launch from victory modal
@@ -245,6 +257,10 @@ export default function App() {
           accuracy,
           questionsCleared,
           totalQuestions,
+          skippedCount: me.skippedCount || 0,
+          skippedQuestionIds: me.skippedQuestionIds || [],
+          participationScore: me.participationScore || 0,
+          questionHistory: me.questionHistory || [],
           language: lang,
           bossDefeated,
           passed
@@ -271,6 +287,12 @@ export default function App() {
     refreshProfile();
   }
 
+  function handleProfileUpdate(updatedUser) {
+    if (!updatedUser) return;
+    setAuthUser((prev) => ({ ...(prev || {}), ...updatedUser }));
+    setProfile((prev) => ({ ...(prev || {}), ...updatedUser }));
+  }
+
   // --- Auth gate ---
   if (!authChecked) {
     return (
@@ -292,9 +314,15 @@ export default function App() {
             onAuthed={handleAuthSuccess}
             onLoginGuest={loginGuest}
             onSwitchToSignup={() => setAuthView("signup")}
+            googleOAuthConfigured={googleOAuthConfigured}
           />
         ) : (
-          <SignupPage onAuthed={handleAuthSuccess} onSwitchToLogin={() => setAuthView("login")} />
+          <SignupPage
+            onAuthed={handleAuthSuccess}
+            onSwitchToLogin={() => setAuthView("login")}
+            onCancel={() => setAuthView("login")}
+            googleOAuthConfigured={googleOAuthConfigured}
+          />
         )}
         {showAuthTransition && <div className="auth-transition-overlay" />}
       </div>
@@ -321,6 +349,7 @@ export default function App() {
           onOpenHistory={() => setStickyPanel((prev) => (prev === "history" ? null : "history"))}
           onOpenTheme={() => setStickyPanel((prev) => (prev === "theme" ? null : "theme"))}
           onOpenSettings={() => setStickyPanel((prev) => (prev === "settings" ? null : "settings"))}
+          onProfileUpdate={handleProfileUpdate}
         />
       )}
 
@@ -402,6 +431,7 @@ export default function App() {
           <MainLevelHub
             player={profile}
             onStartLevel={handleStartCampaignLevel}
+            onProfileUpdate={handleProfileUpdate}
             onBack={() => {
               setShowHomePage(true);
               window.scrollTo({ top: 0, behavior: "instant" });

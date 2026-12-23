@@ -35,16 +35,134 @@ export async function seedInitialUsers() {
   }
 }
 
+function escapeRegex(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 export async function findUserByUsername(username) {
   if (!username || typeof username !== "string") return null;
   const clean = username.trim();
-  return await User.findOne({ username: { $regex: new RegExp(`^${clean}$`, "i") } }).lean();
+  return await User.findOne({ username: { $regex: new RegExp(`^${escapeRegex(clean)}$`, "i") } }).lean();
 }
 
 export async function findUserByEmail(email) {
   if (!email || typeof email !== "string") return null;
   const clean = email.trim().toLowerCase();
   return await User.findOne({ email: clean }).lean();
+}
+
+export async function findUserByGoogleId(googleId) {
+  if (!googleId || typeof googleId !== "string") return null;
+  return await User.findOne({ googleId: googleId.trim() }).lean();
+}
+
+async function generateUniqueUsername(rawName, email) {
+  const baseFromName = String(rawName || "")
+    .trim()
+    .replace(/[^a-zA-Z0-9_]/g, "")
+    .slice(0, 18);
+  const baseFromEmail = String(email || "")
+    .split("@")[0]
+    .replace(/[^a-zA-Z0-9_]/g, "")
+    .slice(0, 18);
+  const base = (baseFromName.length >= 3 ? baseFromName : baseFromEmail.length >= 3 ? baseFromEmail : "Coder");
+
+  if (!(await findUserByUsername(base))) return base;
+
+  for (let i = 0; i < 15; i++) {
+    const suffix = crypto.randomInt(100, 9999).toString();
+    const candidate = `${base.slice(0, 14)}_${suffix}`;
+    if (!(await findUserByUsername(candidate))) return candidate;
+  }
+
+  return `Coder_${nanoid(6)}`;
+}
+
+/**
+ * Finds an existing user by Google ID or email (safely linking the Google ID
+ * without overwriting stats/ELO/XP/coins/progress), or creates a new Google-authenticated
+ * user without ever storing a password.
+ */
+export async function findOrCreateGoogleUser({ googleId, email, name = "", heroId = "kairo" }) {
+  const cleanGoogleId = String(googleId || "").trim();
+  const cleanEmail = String(email || "").trim().toLowerCase();
+
+  if (!cleanGoogleId || !cleanEmail) {
+    throw new Error("Verified Google ID and email are required.");
+  }
+
+  // 1. Check if already linked by googleId
+  const existingByGoogle = await User.findOne({ googleId: cleanGoogleId });
+  if (existingByGoogle) {
+    return {
+      user: existingByGoogle.toObject(),
+      isNewUser: false,
+      linkedExistingAccount: false
+    };
+  }
+
+  // 2. Check if an account with the same email already exists — link safely
+  const existingByEmail = await User.findOne({ email: cleanEmail });
+  if (existingByEmail) {
+    if (existingByEmail.googleId && existingByEmail.googleId !== cleanGoogleId) {
+      throw new Error("This email is already linked to a different Google account.");
+    }
+    existingByEmail.googleId = cleanGoogleId;
+    existingByEmail.authProvider = existingByEmail.passwordHash ? "local+google" : "google";
+    await existingByEmail.save();
+    return {
+      user: existingByEmail.toObject(),
+      isNewUser: false,
+      linkedExistingAccount: true
+    };
+  }
+
+  // 3. Create brand-new user account (never store a Google password)
+  const username = await generateUniqueUsername(name, cleanEmail);
+  const id = `u_${nanoid(8)}`;
+  const userDoc = new User({
+    id,
+    username,
+    email: cleanEmail,
+    passwordHash: "",
+    googleId: cleanGoogleId,
+    authProvider: "google",
+    heroId: heroId || "kairo",
+    elo: 1000,
+    coins: 200,
+    xp: 0,
+    level: 1,
+    wins: 0,
+    losses: 0,
+    winStreak: 0,
+    achievements: ["First Step"],
+    badges: ["Newbie Coder"],
+    tokens: []
+  });
+
+  try {
+    await userDoc.save();
+    return {
+      user: userDoc.toObject(),
+      isNewUser: true,
+      linkedExistingAccount: false
+    };
+  } catch (err) {
+    // Handle concurrent sign-in race cleanly (duplicate key error 11000)
+    if (err && err.code === 11000) {
+      const recovered =
+        (await User.findOne({ googleId: cleanGoogleId }).lean()) ||
+        (await User.findOne({ email: cleanEmail }).lean());
+      if (recovered) {
+        return {
+          user: recovered,
+          isNewUser: false,
+          linkedExistingAccount: false
+        };
+      }
+    }
+    throw err;
+  }
 }
 
 export async function findUserById(userId) {
@@ -93,8 +211,12 @@ export async function getUserByToken(token) {
 
 export function publicUser(user) {
   if (!user) return null;
-  const { passwordHash, tokens, _id, __v, ...safe } = user;
-  return safe;
+  const { passwordHash, tokens, googleId, _id, __v, ...safe } = user;
+  return {
+    ...safe,
+    hasPassword: Boolean(passwordHash),
+    googleLinked: Boolean(googleId)
+  };
 }
 
 export function maskEmail(email) {
@@ -181,7 +303,7 @@ export async function resetUserPassword(identifier, newPassword, code) {
 
   const user = await User.findOne({
     $or: [
-      { username: { $regex: new RegExp(`^${clean}$`, "i") } },
+      { username: { $regex: new RegExp(`^${escapeRegex(clean)}$`, "i") } },
       { email: clean.toLowerCase() }
     ]
   });
@@ -196,6 +318,7 @@ export async function resetUserPassword(identifier, newPassword, code) {
   }
 
   user.passwordHash = hashPassword(newPassword.trim());
+  user.authProvider = user.googleId ? "local+google" : "local";
   user.tokens = [];
   await user.save();
   return user.toObject();
@@ -258,6 +381,10 @@ export async function getLiveProfile(userId, getTierForElo) {
       accuracy: typeof p.accuracy === "number" ? p.accuracy : m.accuracy || 0,
       questionsCleared: p.questionsCleared || m.questionsCleared || 0,
       totalQuestions: p.totalQuestions || m.totalQuestions || 14,
+      skippedCount: typeof p.skippedCount === "number" ? p.skippedCount : m.skippedCount || 0,
+      skippedQuestionIds: p.skippedQuestionIds || m.skippedQuestionIds || [],
+      participationScore: typeof p.participationScore === "number" ? p.participationScore : m.participationScore || 0,
+      questionHistory: m.questionHistory || [],
       eloDelta: p.eloDelta || m.eloDelta || 0,
       coinsEarned: p.coinsEarned || m.coinsEarned || 0,
       xpEarned: p.xpEarned || m.xpEarned || 0
@@ -297,6 +424,10 @@ export async function recordMatchResult({
   levelName = "Level 1: Novice",
   questionsCleared = 0,
   totalQuestions = 14,
+  skippedCount = 0,
+  skippedQuestionIds = [],
+  participationScore = 0,
+  questionHistory = [],
   allPlayers = []
 }) {
   if (!userId) return null;
@@ -347,6 +478,9 @@ export async function recordMatchResult({
       accuracy: p.accuracy || 0,
       hp: p.hp || 0,
       won: p.won || false,
+      skippedCount: p.skippedCount || 0,
+      skippedQuestionIds: Array.isArray(p.skippedQuestionIds) ? p.skippedQuestionIds : [],
+      participationScore: p.participationScore || 0,
       eloDelta: p.eloDelta || 0,
       coinsEarned: p.coinsEarned || 0,
       xpEarned: p.xpEarned || 0
@@ -362,6 +496,9 @@ export async function recordMatchResult({
         accuracy,
         hp: 100,
         won,
+        skippedCount,
+        skippedQuestionIds: Array.isArray(skippedQuestionIds) ? skippedQuestionIds : [],
+        participationScore,
         eloDelta,
         coinsEarned,
         xpEarned
@@ -379,6 +516,10 @@ export async function recordMatchResult({
     winnerId: won ? user.id : undefined,
     questionsCleared,
     totalQuestions,
+    skippedCount,
+    skippedQuestionIds: Array.isArray(skippedQuestionIds) ? skippedQuestionIds : [],
+    participationScore,
+    questionHistory: Array.isArray(questionHistory) ? questionHistory : [],
     accuracy,
     eloDelta,
     coinsEarned,

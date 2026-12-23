@@ -1,4 +1,7 @@
+import { useState } from "react";
 import { getHeroById, getTierForElo, getNextTierProgress } from "../data/animeData.js";
+import CharacterSelectModal from "./CharacterSelectModal.jsx";
+import Character3DViewer from "./Character3DViewer.jsx";
 
 function EloRing({ elo, size = 118 }) {
   const radius = (size - 12) / 2;
@@ -44,8 +47,9 @@ function SkillBar({ label, value }) {
   );
 }
 
-export default function ProfilePage({ player }) {
-  const hero = getHeroById(player?.heroId || "kairo");
+export default function ProfilePage({ player, onProfileUpdate }) {
+  const [showCharSelect, setShowCharSelect] = useState(false);
+  const hero = getHeroById(player?.heroId || "cyber-ninja");
   const tier = getTierForElo(player?.elo || 1000);
   const progress = getNextTierProgress(player?.elo || 1000);
 
@@ -96,12 +100,31 @@ export default function ProfilePage({ player }) {
         </div>
 
         <div className="hero-elo-gauge">
-          <button className="btn btn-start" disabled>
-            ⚡ PROFILE ACTIVE
+          <button className="btn btn-start" onClick={() => setShowCharSelect(true)}>
+            🥷 CHANGE 3D FIGHTER
           </button>
           <span className="hero-elo-gauge-label">{Math.round(progress * 100)}% TO NEXT TIER</span>
         </div>
       </section>
+
+      <section className="glass-panel" style={{ padding: 16, borderRadius: 18, marginBottom: 16 }}>
+        <Character3DViewer
+          characterId={hero.id}
+          animation="idle"
+          height={260}
+          interactive={true}
+          autoRotate={true}
+          showPedestal={true}
+        />
+      </section>
+
+      {showCharSelect && (
+        <CharacterSelectModal
+          profile={player}
+          onClose={() => setShowCharSelect(false)}
+          onCharacterSaved={(updated) => onProfileUpdate?.(updated)}
+        />
+      )}
 
       <div className="profile-main-grid">
         {/* Battle Performance Analytics */}

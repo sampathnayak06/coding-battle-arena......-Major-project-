@@ -121,6 +121,9 @@ router.get("/:levelId", requireAuth, async (req, res) => {
     });
   } catch (err) {
     console.error("[levels/:levelId] error:", err);
+    if (err.code === "QUESTION_POOL_EXHAUSTED") {
+      return res.status(409).json({ error: err.message, code: err.code });
+    }
     res.status(500).json({ error: err.message || "Failed to load level details" });
   }
 });
@@ -140,6 +143,10 @@ router.post("/:levelId/complete", requireAuth, async (req, res) => {
       accuracy = 0,
       questionsCleared = 0,
       totalQuestions = 5,
+      skippedCount = 0,
+      skippedQuestionIds = [],
+      participationScore = 0,
+      questionHistory = [],
       language = "JAVASCRIPT",
       bossDefeated = false,
       passed: clientPassed
@@ -209,7 +216,8 @@ router.post("/:levelId/complete", requireAuth, async (req, res) => {
       levelEntry.completedAt = new Date();
 
       // Award XP & coins (first time language completion gives full reward, repeats give partial)
-      xpEarned = wasLangCompletedBefore ? Math.round(config.xpReward * 0.4) : config.xpReward;
+      const skipXpBonus = Math.max(0, Number(skippedCount) || 0) * 15;
+      xpEarned = (wasLangCompletedBefore ? Math.round(config.xpReward * 0.4) : config.xpReward) + skipXpBonus;
       coinsEarned = wasLangCompletedBefore ? Math.round(config.coinReward * 0.4) : config.coinReward;
 
       userDoc.xp = (userDoc.xp || 0) + xpEarned;
@@ -218,6 +226,12 @@ router.post("/:levelId/complete", requireAuth, async (req, res) => {
       userDoc.winStreak = (userDoc.winStreak || 0) + 1;
       userDoc.level = Math.floor(userDoc.xp / 500) + 1;
     } else {
+      const skipXpBonus = Math.max(0, Number(skippedCount) || 0) * 15;
+      if (skipXpBonus > 0) {
+        xpEarned = skipXpBonus;
+        userDoc.xp = (userDoc.xp || 0) + skipXpBonus;
+        userDoc.level = Math.floor(userDoc.xp / 500) + 1;
+      }
       levelEntry.languageProgress.set(langKey, langProg);
       userDoc.losses = (userDoc.losses || 0) + 1;
       userDoc.winStreak = 0;
@@ -242,6 +256,9 @@ router.post("/:levelId/complete", requireAuth, async (req, res) => {
           isAI: false,
           questionsCleared,
           totalQuestions,
+          skippedCount: Number(skippedCount) || 0,
+          skippedQuestionIds: Array.isArray(skippedQuestionIds) ? skippedQuestionIds : [],
+          participationScore: Number(participationScore) || 0,
           accuracy: numericAccuracy,
           hp: passed ? 100 : 0,
           won: passed,
@@ -253,6 +270,10 @@ router.post("/:levelId/complete", requireAuth, async (req, res) => {
       winnerId: passed ? userDoc.id : undefined,
       questionsCleared,
       totalQuestions,
+      skippedCount: Number(skippedCount) || 0,
+      skippedQuestionIds: Array.isArray(skippedQuestionIds) ? skippedQuestionIds : [],
+      participationScore: Number(participationScore) || 0,
+      questionHistory: Array.isArray(questionHistory) ? questionHistory : [],
       accuracy: numericAccuracy,
       coinsEarned,
       xpEarned,

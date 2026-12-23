@@ -564,34 +564,52 @@ export const CAMPAIGN_LEVELS = [
 
 export function getCampaignLevelConfig(levelId) {
   const id = Number(levelId);
-  return CAMPAIGN_LEVELS.find((l) => l.levelId === id) || CAMPAIGN_LEVELS[0];
+  return CAMPAIGN_LEVELS.find((l) => l.levelId === id) || null;
 }
 
-// Builds the question series for a specific campaign level and language
+// Builds the unique, validated, randomized question series for a specific campaign level and language.
+// Never silently recycles questions from other levels when a level's pool is missing or exhausted.
 export function buildCampaignLevelSeries(levelId, language = "javascript") {
   const config = getCampaignLevelConfig(levelId);
   const lang = String(language || "javascript").toLowerCase();
 
-  // Retrieve distinct, progressive questions customized for this specific level & language
-  const customQuestions = getLevelQuestions(levelId, lang);
-  if (customQuestions && customQuestions.length > 0) {
-    return customQuestions.map((q) => {
-      if (q.type === "mcq") {
-        return normalizeMcqOptions(stripAnswer(q, true));
-      }
-      return stripAnswer(q, true);
-    });
+  if (!config) {
+    const err = new Error(`Question pool unavailable: Level ${levelId} does not exist.`);
+    err.code = "QUESTION_POOL_EXHAUSTED";
+    throw err;
   }
 
-  // Fallback pool in case of edge cases
-  const mcqPool = (mcqQuestions[lang] || mcqQuestions.javascript || []).filter((q) => validateMcq(q, lang));
-  const codePool = codeQuestions[lang] || codeQuestions.javascript || [];
+  const levelQuestions = getLevelQuestions(config.levelId, lang, { strict: true, randomize: false });
+  const seenIds = new Set();
+  const seenPrompts = new Set();
+  const validMcqs = [];
+  const validCodes = [];
 
-  const mcqPicked = shuffle(mcqPool).slice(0, Math.min(config.mcqCount, mcqPool.length));
-  const codePicked = shuffle(codePool).slice(0, Math.min(config.codeCount, codePool.length));
+  for (const q of levelQuestions) {
+    if (!q || seenIds.has(q.id)) continue;
+    const promptKey = String(q.question || q.statement || "").trim().toLowerCase();
+    if (promptKey && seenPrompts.has(promptKey)) continue;
 
-  const normalizedMcqs = mcqPicked.map(normalizeMcqOptions).map((q) => stripAnswer(q, true));
-  const strippedCode = codePicked.map((q) => stripAnswer(q, true));
+    if (q.type === "mcq") {
+      if (!validateMcq(q, lang)) continue;
+      seenIds.add(q.id);
+      if (promptKey) seenPrompts.add(promptKey);
+      validMcqs.push(normalizeMcqOptions(stripAnswer(q, true)));
+    } else if (q.type === "code") {
+      seenIds.add(q.id);
+      if (promptKey) seenPrompts.add(promptKey);
+      validCodes.push(stripAnswer(q, true));
+    }
+  }
 
-  return [...normalizedMcqs, ...strippedCode];
+  if (validMcqs.length === 0 && validCodes.length === 0) {
+    const err = new Error(
+      `Question pool exhausted for Level ${config.levelId} (${lang.toUpperCase()}). No valid unique questions remain without recycling.`
+    );
+    err.code = "QUESTION_POOL_EXHAUSTED";
+    throw err;
+  }
+
+  // Randomize MCQ order while keeping any boss/code challenge at the finale
+  return [...shuffle(validMcqs), ...validCodes];
 }

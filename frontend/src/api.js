@@ -6,14 +6,45 @@ const getApiUrl = () => {
 };
 const API_URL = getApiUrl();
 const TOKEN_KEY = "cba_token";
+const REMEMBER_IDENTIFIER_KEY = "cba_remember_identifier";
 
 export function getToken() {
-  return localStorage.getItem(TOKEN_KEY);
+  return localStorage.getItem(TOKEN_KEY) || sessionStorage.getItem(TOKEN_KEY);
 }
 
-export function setToken(token) {
-  if (token) localStorage.setItem(TOKEN_KEY, token);
-  else localStorage.removeItem(TOKEN_KEY);
+export function setToken(token, remember = true) {
+  if (!token) {
+    localStorage.removeItem(TOKEN_KEY);
+    sessionStorage.removeItem(TOKEN_KEY);
+    return;
+  }
+  if (remember) {
+    localStorage.setItem(TOKEN_KEY, token);
+    sessionStorage.removeItem(TOKEN_KEY);
+  } else {
+    sessionStorage.setItem(TOKEN_KEY, token);
+    localStorage.removeItem(TOKEN_KEY);
+  }
+}
+
+export function getRememberedIdentifier() {
+  try {
+    return localStorage.getItem(REMEMBER_IDENTIFIER_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+export function setRememberedIdentifier(identifier, remember) {
+  try {
+    if (remember && identifier) {
+      localStorage.setItem(REMEMBER_IDENTIFIER_KEY, String(identifier).trim());
+    } else {
+      localStorage.removeItem(REMEMBER_IDENTIFIER_KEY);
+    }
+  } catch {
+    // Ignore storage errors (private browsing, etc.)
+  }
 }
 
 async function request(path, options = {}) {
@@ -28,7 +59,14 @@ async function request(path, options = {}) {
       }
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status} error`);
+    if (!res.ok) {
+      if (res.status === 404 && !data.error) {
+        throw new Error(
+          `Backend endpoint not found (404) at ${API_URL}${path}. Make sure the backend server is deployed/running and VITE_API_URL is set correctly.`
+        );
+      }
+      throw new Error(data.error || `HTTP ${res.status} error`);
+    }
     return data;
   } catch (err) {
     console.error(`[API Request Failure] Endpoint: ${url}`, {
@@ -69,6 +107,17 @@ export function login({ username, password }) {
   return request("/api/auth/login", { method: "POST", body: JSON.stringify({ username, password }) });
 }
 
+export function fetchGoogleAuthStatus() {
+  return request("/api/auth/google/status");
+}
+
+export function googleLogin({ credential, heroId }) {
+  return request("/api/auth/google", {
+    method: "POST",
+    body: JSON.stringify({ credential, heroId })
+  });
+}
+
 export function sendForgotPasswordCode({ identifier }) {
   return request("/api/auth/forgot-password/send-code", {
     method: "POST",
@@ -93,6 +142,13 @@ export function fetchLeaderboard() {
 
 export function fetchProfile(userId) {
   return request(`/api/profile${userId ? `/${userId}` : ""}`);
+}
+
+export function updateSelectedCharacter(heroId) {
+  return request("/api/profile/character", {
+    method: "PUT",
+    body: JSON.stringify({ heroId })
+  });
 }
 
 // --- Campaign Levels API ---
