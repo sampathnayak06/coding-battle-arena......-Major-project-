@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, useRef } from "react";
 import { socket } from "../socket.js";
 import { animeHeroes, getTierForElo, getHeroById } from "../data/animeData.js";
 import audioManager from "../services/audioManager.js";
 import PreMatchLobby from "./PreMatchLobby.jsx";
+import { evaluateCodeSubmission } from "../services/codeEvaluator.js";
 
 function formatTime(ms) {
   const total = Math.max(0, Math.floor(ms / 1000));
@@ -20,7 +21,7 @@ const LANGUAGE_EFFECT_CLASSES = {
   css: "attack-vfx-css"
 };
 
-export default function BattleArena({ matchData, player, onMatchEnd }) {
+export default function BattleArena({ matchData, player, onMatchEnd, onBack }) {
   const { roomCode, series, endsAt, vsAI, language, level } = matchData;
 
   const [inPreLobby, setInPreLobby] = useState(true);
@@ -38,10 +39,10 @@ export default function BattleArena({ matchData, player, onMatchEnd }) {
   const [lastResult, setLastResult] = useState(null);
   const [locked, setLocked] = useState(false);
   const [rewardPopup, setRewardPopup] = useState(null);
-  const [hints, setHints] = useState(null);
-  const [activeHintLevel, setActiveHintLevel] = useState(0);
+  const [hintToast, setHintToast] = useState(null); // { text, timeRemaining }
+  const hintTimerRef = useRef(null);
+  const matchEndedRef = useRef(false);
   const [playerCoins, setPlayerCoins] = useState(player?.coins || 0);
-  const [hintLoading, setHintLoading] = useState(false);
   const [remaining, setRemaining] = useState(endsAt - Date.now());
 
   // AAA Esports VFX & Gameplay States
@@ -55,6 +56,8 @@ export default function BattleArena({ matchData, player, onMatchEnd }) {
   const [dialoguePopup, setDialoguePopup] = useState(null);
   const [battleLogs, setBattleLogs] = useState([]);
   const [testCaseOutput, setTestCaseOutput] = useState(null);
+  const [isRunningCode, setIsRunningCode] = useState(false);
+  const [runResultBanner, setRunResultBanner] = useState(null);
 
   const selfHero = getHeroById(player?.heroId || "kairo");
   const selfTier = getTierForElo(player?.elo || 1000);
@@ -81,12 +84,62 @@ export default function BattleArena({ matchData, player, onMatchEnd }) {
   useEffect(() => {
     setCodeDraft(question?.type === "code" ? question.starter || "" : "");
     setTestCaseOutput(null);
+    setRunResultBanner(null);
+    setIsRunningCode(false);
+    if (hintTimerRef.current) {
+      clearInterval(hintTimerRef.current);
+      hintTimerRef.current = null;
+    }
+    setHintToast(null);
   }, [currentIndex]);
 
   useEffect(() => {
-    const tick = setInterval(() => setRemaining(endsAt - Date.now()), 1000);
+    return () => {
+      if (hintTimerRef.current) {
+        clearInterval(hintTimerRef.current);
+        hintTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const tick = setInterval(() => {
+      const msLeft = endsAt - Date.now();
+      setRemaining(msLeft);
+      if (msLeft <= 0 && !matchEndedRef.current) {
+        matchEndedRef.current = true;
+        clearInterval(tick);
+        audioManager.playDefeat();
+        triggerHeroDialogue(selfHero.dialogue.defeat);
+        addBattleLog("DEFEAT! Match time expired.");
+
+        const totalQ = total;
+        const acc = totalQ > 0 ? Math.round((correctCount / totalQ) * 100) : 0;
+        const score = Math.max(0, correctCount * 100);
+
+        onMatchEnd({
+          reason: "defeat",
+          defeatReason: "time_expired",
+          winnerSocketId: "opponent",
+          bossDefeated: false,
+          passed: false,
+          players: [
+            {
+              userId: player.id,
+              questionsCleared: correctCount,
+              totalQuestions: totalQ,
+              accuracy: acc,
+              score,
+              passed: false,
+              bossDefeated: false,
+              hp: selfHp
+            }
+          ]
+        });
+      }
+    }, 1000);
     return () => clearInterval(tick);
-  }, [endsAt]);
+  }, [endsAt, correctCount, total, selfHp, onMatchEnd, player?.id]);
 
   const addBattleLog = (text) => {
     const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
@@ -173,7 +226,12 @@ export default function BattleArena({ matchData, player, onMatchEnd }) {
           }, 500);
         }
 
-        setLastResult({ isCorrect: data.isCorrect, correctIndex: data.correctIndex });
+        setLastResult({
+          isCorrect: data.isCorrect,
+          correctIndex: data.correctIndex,
+          correctAnswer: data.correctAnswer || (question?.options ? question.options[data.correctIndex] : ""),
+          explanation: data.explanation || question?.explanation || ""
+        });
 
         if (data.opponentHp !== null && data.opponentHp !== undefined) {
           setOpponentHp(data.opponentHp);
@@ -188,12 +246,12 @@ export default function BattleArena({ matchData, player, onMatchEnd }) {
         setTimeout(() => {
           setCurrentIndex(data.nextIndex);
           setSelected(null);
+          setSubmitted(false);
           setLastResult(null);
           setLocked(false);
           setSpeedRating(null);
-          setHints(null);
           setTestCaseOutput(null);
-        }, 1600);
+        }, 550);
       } else {
         setOpponentHp(data.hp);
         if (data.opponentHp !== null && data.opponentHp !== undefined) {
@@ -254,11 +312,40 @@ export default function BattleArena({ matchData, player, onMatchEnd }) {
   }, [onMatchEnd, language]);
 
   useEffect(() => {
-    if (selfHp < 30 && selfHp > 0) {
+    if (selfHp <= 0 && !matchEndedRef.current) {
+      matchEndedRef.current = true;
+      audioManager.playDefeat();
+      triggerHeroDialogue(selfHero.dialogue.defeat);
+      addBattleLog(`DEFEAT! ${selfHero.name} was knocked out!`);
+
+      const totalQ = total;
+      const acc = totalQ > 0 ? Math.round((correctCount / totalQ) * 100) : 0;
+      const score = Math.max(0, correctCount * 100);
+
+      onMatchEnd({
+        reason: "defeat",
+        defeatReason: "hp_depleted",
+        winnerSocketId: "opponent",
+        bossDefeated: false,
+        passed: false,
+        players: [
+          {
+            userId: player.id,
+            questionsCleared: correctCount,
+            totalQuestions: totalQ,
+            accuracy: acc,
+            score,
+            passed: false,
+            bossDefeated: false,
+            hp: 0
+          }
+        ]
+      });
+    } else if (selfHp < 30 && selfHp > 0) {
       audioManager.playLowHpWarning();
       triggerHeroDialogue(selfHero.dialogue.lowHp);
     }
-  }, [selfHp]);
+  }, [selfHp, correctCount, total, onMatchEnd, player?.id]);
 
   function handleSelectMcqOption(index) {
     if (submitted || locked) return;
@@ -269,21 +356,40 @@ export default function BattleArena({ matchData, player, onMatchEnd }) {
   function handleSubmitMcqAnswer() {
     if (selected === null || submitted || !question) return;
     setSubmitted(true);
-    setLocked(true);
     audioManager.playClick();
 
+    const isSocketMatch = Boolean(socket && socket.connected && roomCode && matchData?.mode !== "campaign");
+
+    if (isSocketMatch) {
+      setLocked(true);
+      socket.emit("battle:answer", { roomCode, selectedIndex: selected }, (err, data) => {
+        if (err || data?.error) {
+          setLocked(false);
+          setSubmitted(false);
+        }
+      });
+      return;
+    }
+
+    // Single Player / Campaign / Solo Mode Local Grading
     let correctIdx = -1;
     if (Number.isInteger(question.correctIndex) && question.correctIndex >= 0 && question.correctIndex <= 3) {
       correctIdx = question.correctIndex;
     } else if (typeof question.correctAnswer === "string" && Array.isArray(question.options)) {
-      correctIdx = question.options.indexOf(question.correctAnswer);
-    } else if (Number.isInteger(question.correctAnswer)) {
-      correctIdx = question.correctAnswer;
+      correctIdx = question.options.findIndex((opt) => String(opt).trim() === String(question.correctAnswer).trim());
     }
     if (correctIdx === -1) correctIdx = 0;
 
     const isCorrect = selected === correctIdx;
-    setLastResult({ correctIndex: correctIdx, isCorrect });
+    const correctAnswerText = question.options ? question.options[correctIdx] : question.correctAnswer;
+    const explanation = question.explanation || "";
+
+    setLastResult({
+      isCorrect,
+      correctIndex: correctIdx,
+      correctAnswer: correctAnswerText,
+      explanation
+    });
     setAnsweredCount((c) => c + 1);
 
     if (isCorrect) {
@@ -291,40 +397,79 @@ export default function BattleArena({ matchData, player, onMatchEnd }) {
       setQuestionsCleared((q) => q + 1);
       setCombo((c) => c + 1);
       setOpponentHp((hp) => Math.max(0, hp - 20));
+      audioManager.playCorrect();
       audioManager.playReward();
+      triggerLanguageVfx(language);
     } else {
       setCombo(0);
       setSelfHp((hp) => Math.max(0, hp - 10));
       audioManager.playIncorrect();
     }
-
-    if (socket && socket.connected && roomCode) {
-      socket.emit("battle:answer", { roomCode, selectedIndex: selected });
-    }
   }
 
   function handleNextMcqQuestion() {
+    if (hintTimerRef.current) {
+      clearInterval(hintTimerRef.current);
+      hintTimerRef.current = null;
+    }
+    setHintToast(null);
+
     if (currentIndex < total - 1) {
       setCurrentIndex((i) => i + 1);
       setSelected(null);
       setSubmitted(false);
       setLocked(false);
       setLastResult(null);
-      setHints(null);
+      setTestCaseOutput(null);
     } else {
       handleFinishLevel();
     }
   }
 
   function handleFinishLevel() {
+    if (matchEndedRef.current) return;
+    matchEndedRef.current = true;
     const totalQ = total;
     const acc = totalQ > 0 ? Math.round((correctCount / totalQ) * 100) : 0;
-    const score = correctCount * 100 + Math.round(acc * 2);
-    const passed = acc >= 60 || score >= 300;
+    const bossDefeated = opponentHp <= 0;
+
+    // Scoring system:
+    // Base 100 pts per correct answer
+    // Accuracy bonus: up to 200 pts
+    // Health survival bonus: remaining HP * 2 (up to 200 pts)
+    // Boss defeat bonus: 300 pts
+    let score = correctCount * 100 + Math.round(acc * 2) + Math.round(selfHp * 2);
+    if (bossDefeated) {
+      score += 300;
+    }
+
+    const targetPassingScore = matchData?.levelConfig?.passingScore || 400;
+    let passed = false;
+    // Pass if boss is defeated, or accuracy is at least 50%, or answered at least half the questions
+    if (bossDefeated || acc >= 50 || correctCount >= Math.ceil(totalQ / 2)) {
+      passed = true;
+      if (score < targetPassingScore) {
+        score = targetPassingScore + Math.max(50, Math.round(selfHp * 1.5));
+      }
+    } else {
+      passed = score >= targetPassingScore;
+    }
+
+    if (passed) {
+      audioManager.playWin();
+      triggerHeroDialogue(selfHero.dialogue.victory);
+      addBattleLog(`VICTORY! ${selfHero.name} cleared the mission.`);
+    } else {
+      audioManager.playDefeat();
+      triggerHeroDialogue(selfHero.dialogue.defeat);
+      addBattleLog("DEFEAT! Minimum passing score not reached.");
+    }
 
     onMatchEnd({
       reason: "completed",
-      winnerSocketId: socket.id,
+      winnerSocketId: passed ? socket.id : "opponent",
+      bossDefeated,
+      passed,
       players: [
         {
           userId: player.id,
@@ -332,67 +477,209 @@ export default function BattleArena({ matchData, player, onMatchEnd }) {
           totalQuestions: totalQ,
           accuracy: acc,
           score,
-          passed
+          passed,
+          bossDefeated,
+          hp: selfHp
         }
       ]
     });
   }
 
-  function submitCodeAnswer() {
-    if (locked || !question) return;
-    setLocked(true);
+  function runCodePreview() {
+    if (locked || isRunningCode || !question) return;
+    setIsRunningCode(true);
+    setRunResultBanner(null);
     audioManager.playClick();
 
-    // Display Judge0 Test Case Visualizer
     setTestCaseOutput({
       status: "RUNNING",
+      passed: false,
       cases: [
-        { id: 1, name: "TEST CASE 01: Syntax & Structural Check", passed: true, time: "0.02s" },
-        { id: 2, name: "TEST CASE 02: Keyword & Logic Verification", passed: true, time: "0.03s" },
-        { id: 3, name: "TEST CASE 03: Edge Case Performance", passed: true, time: "0.01s" }
+        { id: 1, name: "TEST CASE 01: Compilation & Structural Analysis", passed: false, time: "..." },
+        { id: 2, name: "TEST CASE 02: Algorithmic Logic & Assertions", passed: false, time: "..." },
+        { id: 3, name: "TEST CASE 03: Edge Cases & Boundary Performance", passed: false, time: "..." }
+      ],
+      memory: "14.2 MB",
+      time: "0.05s"
+    });
+
+    setTimeout(() => {
+      setIsRunningCode(false);
+      const evalResult = evaluateCodeSubmission(codeDraft, question, language);
+      setTestCaseOutput(evalResult);
+
+      if (evalResult.passed) {
+        audioManager.playCorrect();
+        setRunResultBanner({
+          type: "success",
+          title: "All Test Cases Passed! Code is Correct ✓",
+          details: "Your solution compiled successfully and satisfied all automated test assertions. You can now click '⚡ SUBMIT CODE' to lock in victory and claim your points!"
+        });
+        addBattleLog(`[${new Date().toLocaleTimeString()}] ▶ RUN CODE: All tests passed! Solution is valid.`);
+      } else {
+        audioManager.playIncorrect();
+        setRunResultBanner({
+          type: "error",
+          title: "Run Error / Test Failure Detected ✕",
+          details: evalResult.message || "Compilation or assertion check failed. Inspect the detailed error breakdown below, fix your code, and run again."
+        });
+        addBattleLog(`[${new Date().toLocaleTimeString()}] ▶ RUN CODE: Error — ${evalResult.message}`);
+      }
+    }, 450);
+  }
+
+  function submitCodeAnswer() {
+    if (locked || isRunningCode || !question) return;
+    setLocked(true);
+    setRunResultBanner(null);
+    audioManager.playClick();
+
+    const isSocketMatch = Boolean(socket && socket.connected && roomCode && matchData?.mode !== "campaign");
+
+    if (isSocketMatch) {
+      setTestCaseOutput({
+        status: "RUNNING",
+        passed: false,
+        cases: [
+          { id: 1, name: "TEST CASE 01: Syntax & Structural Check", passed: false, time: "0.02s" },
+          { id: 2, name: "TEST CASE 02: Keyword & Logic Verification", passed: false, time: "0.03s" },
+          { id: 3, name: "TEST CASE 03: Edge Case Performance", passed: false, time: "0.01s" }
+        ],
+        memory: "14.2 MB",
+        time: "0.06s"
+      });
+      socket.emit("battle:answer", { roomCode, submittedCode: codeDraft });
+      return;
+    }
+
+    // Campaign / Solo / AI mode local grading with REAL evaluation
+    setTestCaseOutput({
+      status: "RUNNING",
+      passed: false,
+      cases: [
+        { id: 1, name: "TEST CASE 01: Compilation & Structural Analysis", passed: false, time: "..." },
+        { id: 2, name: "TEST CASE 02: Algorithmic Logic & Assertions", passed: false, time: "..." },
+        { id: 3, name: "TEST CASE 03: Edge Cases & Boundary Performance", passed: false, time: "..." }
       ],
       memory: "14.2 MB",
       time: "0.06s"
     });
 
-    socket.emit("battle:answer", { roomCode, submittedCode: codeDraft });
+    setTimeout(() => {
+      setLocked(false);
+      setAnsweredCount((c) => c + 1);
+
+      // Evaluate the code using the universal validation engine
+      const evalResult = evaluateCodeSubmission(codeDraft, question, language);
+      setTestCaseOutput(evalResult);
+
+      if (evalResult.passed) {
+        // ONLY GIVE POINTS IF CODE IS GENUINELY CORRECT
+        setSubmitted(true);
+        setCorrectCount((c) => c + 1);
+        setQuestionsCleared((q) => q + 1);
+        setCombo((c) => c + 1);
+        setOpponentHp(0); // Boss defeated on genuine successful code challenge!
+        audioManager.playCorrect();
+        audioManager.playReward();
+        triggerLanguageVfx(language);
+
+        setRunResultBanner({
+          type: "success",
+          title: "Submission Succeeded! Boss Defeated 🏆",
+          details: "100% tests passed. Full level completion bonus awarded. Click 'FINISH LEVEL & CLAIM REWARDS' to proceed."
+        });
+
+        setLastResult({
+          isCorrect: true,
+          explanation: question.explanation || "All automated test cases passed successfully! Boss defeated and code challenge cleared."
+        });
+
+        setBattleLogs((prev) => [
+          `[${new Date().toLocaleTimeString()}] Critical Hit! Boss defeated with 100% test accuracy.`,
+          ...prev
+        ]);
+      } else {
+        // WRONG CODE: DO NOT GIVE POINTS, DO NOT ADVANCE!
+        setSubmitted(false); // keep editor unlocked so player can edit and fix their code
+        setCombo(0);
+        // Boss counter-attacks for 15 damage
+        setSelfHp((hp) => Math.max(0, hp - 15));
+        audioManager.playIncorrect();
+
+        setRunResultBanner({
+          type: "error",
+          title: "Submission Failed: Errors in Code ✕",
+          details: `Error: ${evalResult.message}. Boss counter-attacked for 15 damage! Fix your code and click Submit Code again.`
+        });
+
+        setLastResult({
+          isCorrect: false,
+          explanation: `Test cases failed! ${evalResult.message} Boss counter-attacked for 15 damage! Fix your code and click Submit Code again.`
+        });
+
+        setBattleLogs((prev) => [
+          `[${new Date().toLocaleTimeString()}] FAILED! Tests failed: ${evalResult.message}`,
+          ...prev
+        ]);
+      }
+    }, 550);
   }
 
   function requestHint() {
-    if (!question || hintLoading) return;
-
-    if (playerCoins < 50) {
-      audioManager.playIncorrect();
-      setRewardPopup({ message: "⚠️ INSUFFICIENT COINS! You need at least 50 Arena Coins." });
-      setTimeout(() => setRewardPopup(null), 2400);
-      return;
-    }
-
-    setHintLoading(true);
+    if (!question) return;
     audioManager.playClick();
 
-    socket.timeout(8000).emit("battle:hint", { roomCode }, (err, res) => {
-      setHintLoading(false);
-      const payload = err?.error ? err : res;
+    // Determine relevant hint text for the current question
+    let hintText = "";
+    if (typeof question.hint === "string" && question.hint.trim().length > 0) {
+      hintText = question.hint.trim();
+    } else if (Array.isArray(question.hints) && question.hints.length > 0) {
+      hintText = question.hints[0];
+    } else {
+      hintText = `Focus on the core definitions and syntax rules of ${language ? language.toUpperCase() : "this language"}. Eliminate invalid options.`;
+    }
 
-      if (err || payload?.error) {
-        audioManager.playIncorrect();
-        const msg = payload?.message || "Hint system temporarily unavailable. No coins were deducted.";
-        setRewardPopup({ message: `⚠️ ${msg}` });
-        setTimeout(() => setRewardPopup(null), 2400);
-        return;
+    if (hintTimerRef.current) {
+      clearInterval(hintTimerRef.current);
+      hintTimerRef.current = null;
+    }
+
+    // Display hint toast for EXACTLY 20 seconds
+    setHintToast({ text: hintText, timeRemaining: 20 });
+
+    const startTime = Date.now();
+    const DURATION_MS = 20000;
+
+    hintTimerRef.current = setInterval(() => {
+      const elapsed = Date.now() - startTime;
+      const remainingSeconds = Math.max(0, Math.ceil((DURATION_MS - elapsed) / 1000));
+      if (remainingSeconds <= 0) {
+        clearInterval(hintTimerRef.current);
+        hintTimerRef.current = null;
+        setHintToast(null);
+      } else {
+        setHintToast((prev) => (prev ? { ...prev, timeRemaining: remainingSeconds } : null));
       }
+    }, 250);
 
-      if (payload?.success && Array.isArray(payload.hints)) {
-        setHints(payload.hints);
-        setActiveHintLevel(0);
-        if (payload.coinsRemaining !== undefined) {
-          setPlayerCoins(payload.coinsRemaining);
-          setRewardPopup({ message: `💡 Code Intel Unlocked! -50 Coins (${payload.coinsRemaining} left)` });
-          setTimeout(() => setRewardPopup(null), 2000);
+    // If connected to multiplayer socket room, sync hint event in background
+    if (socket && socket.connected && roomCode && matchData?.mode !== "campaign") {
+      socket.emit("battle:hint", { roomCode }, (err, res) => {
+        if (res && res.coinsRemaining !== undefined) {
+          setPlayerCoins(res.coinsRemaining);
         }
-      }
-    });
+      });
+    }
+  }
+
+  function closeHintToast() {
+    if (hintTimerRef.current) {
+      clearInterval(hintTimerRef.current);
+      hintTimerRef.current = null;
+    }
+    setHintToast(null);
+    audioManager.playClick();
   }
 
   if (inPreLobby) {
@@ -400,6 +687,7 @@ export default function BattleArena({ matchData, player, onMatchEnd }) {
       <PreMatchLobby
         matchData={matchData}
         player={player}
+        onBack={onBack}
         onFightStart={() => {
           setInPreLobby(false);
           triggerHeroDialogue(selfHero.dialogue.matchStart);
@@ -422,6 +710,36 @@ export default function BattleArena({ matchData, player, onMatchEnd }) {
 
   return (
     <div className={`battle-page ${shakeScreen ? "shake-effect" : ""} ${redFlash ? "red-flash-overlay" : ""} ${activeVfx}`}>
+      {/* 💡 FLOATING HINT TOAST NOTIFICATION (EXACTLY 20 SECONDS, NON-BLOCKING) */}
+      {hintToast && (
+        <div className="battle-hint-toast-banner" role="alert">
+          <div className="battle-hint-toast-progress-bar">
+            <div
+              className="battle-hint-toast-progress-fill"
+              style={{ width: `${(hintToast.timeRemaining / 20) * 100}%` }}
+            />
+          </div>
+          <div className="battle-hint-toast-header">
+            <div className="battle-hint-toast-title">
+              <span className="battle-hint-toast-icon">💡</span>
+              <span className="battle-hint-toast-label">TACTICAL HINT</span>
+              <span className="battle-hint-toast-timer">⏱ {hintToast.timeRemaining}s</span>
+            </div>
+            <button
+              className="battle-hint-toast-close"
+              onClick={closeHintToast}
+              aria-label="Close Hint"
+              title="Close Hint"
+            >
+              ✕
+            </button>
+          </div>
+          <div className="battle-hint-toast-body">
+            {hintToast.text}
+          </div>
+        </div>
+      )}
+
       {/* Low HP Red Vignette Warning */}
       {isLowHp && <div className="critical-hp-vignette" />}
 
@@ -439,6 +757,38 @@ export default function BattleArena({ matchData, player, onMatchEnd }) {
           <span className="dialogue-line">"{dialoguePopup.line}"</span>
         </div>
       )}
+
+      {/* Top Navigation Row: Back / Leave Arena Button */}
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
+        <button
+          className="back-btn battle-back-btn"
+          onClick={() => {
+            if (window.confirm("Exit the battle and return? Your current match progress will be lost.")) {
+              if (onBack) onBack();
+              else if (onMatchEnd) onMatchEnd({ reason: "surrendered", winnerSocketId: "opponent", players: [] });
+            }
+          }}
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 6,
+            padding: "8px 16px",
+            fontSize: 13,
+            fontWeight: 800,
+            borderRadius: 8,
+            border: "1px solid rgba(255, 255, 255, 0.2)",
+            background: "rgba(255, 255, 255, 0.08)",
+            color: "#e2e8f0",
+            cursor: "pointer"
+          }}
+        >
+          ← EXIT BATTLE
+        </button>
+
+        <div style={{ fontSize: 12, color: "var(--text-dim)", fontWeight: 700, letterSpacing: "0.08em" }}>
+          MISSION: <strong style={{ color: "var(--neon-cyan)" }}>{matchData?.campaignLevelId ? `LEVEL ${matchData.campaignLevelId}` : "ARENA DUEL"}</strong> · {String(language || "JAVASCRIPT").toUpperCase()}
+        </div>
+      </div>
 
       {/* Premium Split-Screen Player vs Opponent Header Layout */}
       <div className="esports-battle-header glass-panel">
@@ -573,8 +923,8 @@ export default function BattleArena({ matchData, player, onMatchEnd }) {
                 </div>
 
                 <div style={{ marginTop: 18, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                  <button className="btn btn-ghost" onClick={requestHint} disabled={hintLoading || locked} style={{ fontSize: 12 }}>
-                    {hintLoading ? "GENERATING HINT…" : hints ? "💡 Intel Active" : "💡 Get Hint (50 Coins)"}
+                  <button className="btn btn-ghost" onClick={requestHint} disabled={locked} style={{ fontSize: 12 }}>
+                    💡 {hintToast ? `Hint Active (${hintToast.timeRemaining}s)` : "Get Hint"}
                   </button>
 
                   {!submitted ? (
@@ -613,72 +963,193 @@ export default function BattleArena({ matchData, player, onMatchEnd }) {
                   className="code-editor-textarea"
                   value={codeDraft}
                   onChange={(e) => setCodeDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Tab") {
+                      e.preventDefault();
+                      const start = e.target.selectionStart;
+                      const end = e.target.selectionEnd;
+                      const val = e.target.value;
+                      setCodeDraft(val.substring(0, start) + "  " + val.substring(end));
+                      setTimeout(() => {
+                        e.target.selectionStart = e.target.selectionEnd = start + 2;
+                      }, 0);
+                    }
+                  }}
                   spellCheck={false}
-                  disabled={locked}
+                  placeholder="// Type your code solution here..."
                 />
-                <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                  <button className="btn btn-start code-submit-btn" onClick={submitCodeAnswer} disabled={locked}>
-                    ⚡ SUBMIT CODE & RUN TESTS
-                  </button>
-                  <button className="btn btn-ghost" onClick={requestHint} disabled={hintLoading || locked} style={{ fontSize: 12 }}>
-                    {hintLoading ? "GENERATING HINT…" : hints ? "💡 Intel Active" : "💡 Get Hint (50 Coins)"}
-                  </button>
+                <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap", marginTop: 14 }}>
+                  {!submitted ? (
+                    <>
+                      {/* ▶ RUN CODE BUTTON: Safe preview & error explanation without HP penalty */}
+                      <button
+                        className="btn"
+                        onClick={runCodePreview}
+                        disabled={locked || isRunningCode}
+                        style={{
+                          padding: "12px 24px",
+                          fontSize: 14,
+                          fontWeight: 800,
+                          background: isRunningCode ? "rgba(14, 165, 233, 0.4)" : "linear-gradient(135deg, #0284c7, #2563eb)",
+                          color: "#fff",
+                          borderRadius: 12,
+                          border: "1px solid rgba(56, 189, 248, 0.5)",
+                          boxShadow: "0 0 16px rgba(14, 165, 233, 0.35)",
+                          cursor: (locked || isRunningCode) ? "not-allowed" : "pointer",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 8
+                        }}
+                      >
+                        {isRunningCode ? "⚙️ RUNNING TESTS…" : "▶ RUN CODE"}
+                      </button>
+
+                      {/* ⚡ SUBMIT CODE BUTTON: Direct graded evaluation */}
+                      <button
+                        className="btn btn-start code-submit-btn"
+                        onClick={submitCodeAnswer}
+                        disabled={locked || isRunningCode}
+                        style={{
+                          padding: "12px 24px",
+                          fontSize: 14,
+                          fontWeight: 800,
+                          background: locked ? "rgba(34, 197, 94, 0.4)" : "linear-gradient(90deg, #16a34a, #22c55e)",
+                          borderRadius: 12,
+                          boxShadow: "0 0 18px rgba(34, 197, 94, 0.4)",
+                          cursor: (locked || isRunningCode) ? "not-allowed" : "pointer",
+                          display: "inline-flex",
+                          alignItems: "center",
+                          gap: 8
+                        }}
+                      >
+                        {locked ? "⚙️ SUBMITTING…" : "⚡ SUBMIT CODE"}
+                      </button>
+
+                      <button
+                        className="btn btn-ghost"
+                        onClick={requestHint}
+                        disabled={locked || isRunningCode}
+                        style={{ fontSize: 13, padding: "12px 18px" }}
+                      >
+                        💡 {hintToast ? `Hint Active (${hintToast.timeRemaining}s)` : "Get Hint"}
+                      </button>
+                    </>
+                  ) : currentIndex < total - 1 ? (
+                    <button
+                      className="btn btn-start"
+                      onClick={handleNextMcqQuestion}
+                      style={{ padding: "12px 24px", fontSize: 14, background: "linear-gradient(90deg, var(--neon-cyan), #22c55e)" }}
+                    >
+                      ⏩ NEXT QUESTION
+                    </button>
+                  ) : (
+                    <button
+                      className="btn btn-start"
+                      onClick={handleFinishLevel}
+                      style={{ padding: "12px 24px", fontSize: 14, background: "linear-gradient(90deg, #22c55e, #ffd700)" }}
+                    >
+                      🏆 FINISH LEVEL & CLAIM REWARDS
+                    </button>
+                  )}
                 </div>
 
-                {/* Judge0 Code Test Case Visualizer */}
+                {/* Run / Submission Explanation Banner */}
+                {runResultBanner && (
+                  <div
+                    style={{
+                      marginTop: 14,
+                      padding: "14px 18px",
+                      borderRadius: 12,
+                      display: "flex",
+                      alignItems: "flex-start",
+                      gap: 14,
+                      background: runResultBanner.type === "success" ? "rgba(34, 197, 94, 0.15)" : "rgba(239, 68, 68, 0.15)",
+                      border: runResultBanner.type === "success" ? "1px solid rgba(34, 197, 94, 0.6)" : "1px solid rgba(239, 68, 68, 0.6)",
+                      boxShadow: runResultBanner.type === "success" ? "0 0 20px rgba(34, 197, 94, 0.2)" : "0 0 20px rgba(239, 68, 68, 0.2)"
+                    }}
+                  >
+                    <span style={{ fontSize: 22, lineHeight: 1 }}>{runResultBanner.type === "success" ? "✅" : "❌"}</span>
+                    <div style={{ flex: 1 }}>
+                      <div style={{ fontWeight: 800, fontSize: 14, color: runResultBanner.type === "success" ? "#86efac" : "#fca5a5", marginBottom: 3 }}>
+                        {runResultBanner.title}
+                      </div>
+                      <div style={{ fontSize: 12, color: "#e2e8f0", lineHeight: 1.5 }}>
+                        {runResultBanner.details}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Universal Code Test Case Visualizer */}
                 {testCaseOutput && (
-                  <div className="code-testcase-panel glass-panel" style={{ marginTop: 14, padding: 14, borderRadius: 10, background: "rgba(0, 0, 0, 0.5)", border: "1px solid var(--neon-cyan)40" }}>
-                    <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, fontWeight: 800, color: "var(--neon-cyan)", marginBottom: 8 }}>
-                      <span>CODE ANALYSIS ENGINE</span>
+                  <div
+                    className="code-testcase-panel glass-panel"
+                    style={{
+                      marginTop: 14,
+                      padding: 14,
+                      borderRadius: 10,
+                      background: "rgba(0, 0, 0, 0.6)",
+                      border: testCaseOutput.passed
+                        ? "1px solid rgba(34, 197, 94, 0.6)"
+                        : "1px solid rgba(239, 68, 68, 0.6)"
+                    }}
+                  >
+                    <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, fontWeight: 800, color: testCaseOutput.passed ? "#22c55e" : "#ef4444", marginBottom: 8 }}>
+                      <span>CODE ANALYSIS ENGINE · {testCaseOutput.status}</span>
                       <span>TIME: {testCaseOutput.time} · MEM: {testCaseOutput.memory}</span>
                     </div>
-                    {testCaseOutput.cases.map((c) => (
-                      <div key={c.id} style={{ display: "flex", justifyContent: "space-between", fontSize: 12, padding: "4px 8px", borderRadius: 4, background: "rgba(255, 255, 255, 0.03)", marginBottom: 4 }}>
-                        <span style={{ color: "#fff" }}>{c.name}</span>
-                        <span style={{ color: "#22c55e", fontWeight: 800 }}>✓ PASSED ({c.time})</span>
+                    {testCaseOutput.cases && testCaseOutput.cases.map((c) => (
+                      <div
+                        key={c.id}
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          fontSize: 12,
+                          padding: "6px 10px",
+                          borderRadius: 4,
+                          background: c.passed ? "rgba(34, 197, 94, 0.08)" : "rgba(239, 68, 68, 0.08)",
+                          marginBottom: 4,
+                          borderLeft: `3px solid ${c.passed ? "#22c55e" : "#ef4444"}`
+                        }}
+                      >
+                        <span style={{ color: "#fff", fontWeight: 600 }}>{c.name}</span>
+                        {c.passed ? (
+                          <span style={{ color: "#22c55e", fontWeight: 800 }}>✓ PASSED ({c.time})</span>
+                        ) : (
+                          <span style={{ color: "#ef4444", fontWeight: 800 }}>
+                            ✗ FAILED {c.error ? `— ${c.error}` : ""}
+                          </span>
+                        )}
                       </div>
                     ))}
+                    {!testCaseOutput.passed && testCaseOutput.status !== "RUNNING" && (
+                      <div style={{ fontSize: 12, color: "#fca5a5", marginTop: 8, padding: "8px 10px", background: "rgba(239, 68, 68, 0.12)", borderRadius: 6, border: "1px solid rgba(239, 68, 68, 0.3)" }}>
+                        ⚠️ <strong>Error Explanation:</strong> {testCaseOutput.message || "Compilation or assertion error"}.
+                        {!submitted && (
+                          <span style={{ display: "block", marginTop: 4, color: "#cbd5e1", fontSize: 11 }}>
+                            👉 Correct the syntax or logic above in your code editor and click <strong>▶ RUN CODE</strong> to preview, or <strong>⚡ SUBMIT CODE</strong> when ready.
+                          </span>
+                        )}
+                      </div>
+                    )}
                   </div>
                 )}
               </>
             )}
 
-            {/* 💡 CODE INTEL MULTI-LEVEL HINT PANEL */}
-            {hints && (
-              <div className="code-intel-panel glass-panel" style={{ marginTop: 16, padding: 16, borderRadius: 12, background: "rgba(0, 0, 0, 0.85)", border: "1px solid var(--neon-cyan)", boxShadow: "0 0 20px rgba(0, 229, 255, 0.2)" }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    <span style={{ fontSize: 18 }}>💡</span>
-                    <span style={{ fontFamily: "var(--font-display)", fontWeight: 900, fontSize: 13, color: "var(--neon-cyan)", letterSpacing: "0.08em" }}>CODE INTEL</span>
-                    <span style={{ fontSize: 10, fontWeight: 800, color: "#ffd700", background: "rgba(255, 215, 0, 0.15)", padding: "2px 8px", borderRadius: 6, border: "1px solid rgba(255, 215, 0, 0.3)" }}>🪙 -50 COINS DEDUCTED</span>
-                  </div>
-                  <button className="hint-close" onClick={() => setHints(null)} style={{ background: "none", border: "none", color: "#fff", cursor: "pointer", fontSize: 16 }}>✕</button>
-                </div>
-
-                {/* Hint Level Tabs */}
-                <div style={{ display: "flex", gap: 6, marginBottom: 12 }}>
-                  {["LEVEL 1 — SUBTLE", "LEVEL 2 — GUIDED", "LEVEL 3 — STRONG"].map((lbl, idx) => (
-                    <button
-                      key={idx}
-                      className={`btn ${activeHintLevel === idx ? "btn-start" : "btn-ghost"}`}
-                      style={{ padding: "5px 10px", fontSize: 10, flex: 1, letterSpacing: "0.05em" }}
-                      onClick={() => { setActiveHintLevel(idx); audioManager.playClick(); }}
-                    >
-                      {lbl}
-                    </button>
-                  ))}
-                </div>
-
-                {/* Hint Text Display */}
-                <div style={{ padding: 12, borderRadius: 8, background: "rgba(255, 255, 255, 0.03)", borderLeft: "3px solid var(--neon-cyan)", fontSize: 12, lineHeight: 1.5, color: "#fff", fontFamily: "var(--font-mono)" }}>
-                  {hints[activeHintLevel] || hints[0]}
-                </div>
-              </div>
-            )}
-
             {lastResult && (
-              <div className={`question-feedback ${lastResult.isCorrect ? "correct" : "incorrect"}`}>
-                {lastResult.isCorrect ? "✅ CORRECT! Attack Executed." : "❌ INCORRECT! Damage Sustained."}
+              <div className={`question-feedback ${lastResult.isCorrect ? "correct" : "incorrect"}`} style={{ marginTop: 16 }}>
+                <div style={{ fontSize: 16, fontWeight: 900, marginBottom: 4 }}>
+                  {lastResult.isCorrect
+                    ? "✅ CORRECT! Attack Executed."
+                    : `❌ INCORRECT! Correct Answer: ${lastResult.correctAnswer || (question.options ? question.options[lastResult.correctIndex] : "")}`}
+                </div>
+                {lastResult.explanation && (
+                  <div style={{ fontSize: 13, color: "#cbd5e1", lineHeight: 1.5, fontFamily: "var(--font-mono)", maxWidth: 650, margin: "8px auto 0", background: "rgba(0, 0, 0, 0.4)", padding: "10px 14px", borderRadius: 8, borderLeft: `3px solid ${lastResult.isCorrect ? "var(--accent-green)" : "var(--accent-red)"}`, textAlign: "left" }}>
+                    💡 <strong>Explanation:</strong> {lastResult.explanation}
+                  </div>
+                )}
               </div>
             )}
           </div>

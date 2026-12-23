@@ -17,10 +17,13 @@ import VaultPage from "./components/VaultPage.jsx";
 import CampaignMapPage from "./components/CampaignMapPage.jsx";
 import CampaignVictoryModal from "./components/CampaignVictoryModal.jsx";
 import ThemeStickyNote from "./components/ThemeStickyNote.jsx";
+import SettingsStickyNote from "./components/SettingsStickyNote.jsx";
+import settingsService from "./services/settingsService.js";
 import { loadSavedTheme, applyTheme } from "./services/themeService.js";
 import { fetchMe, fetchProfile, getToken, setToken, fetchLevels, fetchLevelDetails, completeLevel } from "./api.js";
 import { socket, reconnectSocketWithAuth } from "./socket.js";
 import ControlsHUD from "./components/ControlsHUD.jsx";
+import { getLevelQuestions } from "./data/campaignCurriculum.js";
 
 export default function App() {
   const [authUser, setAuthUser] = useState(null);
@@ -40,10 +43,12 @@ export default function App() {
   const [campaignResult, setCampaignResult] = useState(null); // CampaignVictoryModal payload
   const [showAssistHUD, setShowAssistHUD] = useState(false);
   const [showThemeModal, setShowThemeModal] = useState(false);
+  const [showSettingsModal, setShowSettingsModal] = useState(false);
 
-  // Initialize theme on mount
+  // Initialize theme and settings on mount
   useEffect(() => {
     applyTheme(loadSavedTheme());
+    settingsService.loadSettings();
   }, []);
 
   // Restore session from token
@@ -168,26 +173,38 @@ export default function App() {
 
   // Launch campaign level with chosen language
   async function handleStartCampaignLevel({ levelId, language = "javascript", levelConfig }) {
+    const lang = String(language || "javascript").toLowerCase();
+    let levelSeries = [];
+    let effectiveConfig = levelConfig;
+
     try {
-      const lang = String(language).toLowerCase();
       const res = await fetchLevelDetails(levelId, lang);
-      const levelSeries = res.series || [];
-      setCampaignLevelConfig(res.level || levelConfig);
-      setShowHomePage(false);
-      setMatchData({
-        roomCode: `camp_lvl_${levelId}_${lang}`,
-        series: levelSeries,
-        endsAt: Date.now() + (levelConfig?.timeLimitMinutes || 10) * 60 * 1000,
-        vsAI: true,
-        language: lang,
-        level: { level: levelId, name: levelConfig?.title || `Level ${levelId}` },
-        mode: "campaign",
-        campaignLevelId: levelId
-      });
-      setStickyPanel(null);
+      if (res && Array.isArray(res.series) && res.series.length > 0) {
+        levelSeries = res.series;
+        if (res.level) effectiveConfig = res.level;
+      }
     } catch (err) {
-      console.error("[App] handleStartCampaignLevel error:", err);
+      console.warn("[App] fetchLevelDetails fallback to client curriculum:", err);
     }
+
+    // Always guarantee distinct, rich questions for this exact level & language
+    if (!levelSeries || levelSeries.length === 0) {
+      levelSeries = getLevelQuestions(levelId, lang);
+    }
+
+    setCampaignLevelConfig(effectiveConfig);
+    setShowHomePage(false);
+    setMatchData({
+      roomCode: `camp_lvl_${levelId}_${lang}`,
+      series: levelSeries,
+      endsAt: Date.now() + (effectiveConfig?.timeLimitMinutes || 10) * 60 * 1000,
+      vsAI: true,
+      language: lang,
+      level: { level: levelId, name: effectiveConfig?.title || `Level ${levelId}` },
+      mode: "campaign",
+      campaignLevelId: levelId
+    });
+    setStickyPanel(null);
   }
 
   // Next campaign level launch from victory modal
@@ -216,9 +233,11 @@ export default function App() {
       const me = (result.players || []).find((p) => !p.isAI) || {};
       const questionsCleared = me.questionsCleared || 0;
       const totalQuestions = matchData.series?.length || 5;
-      const accuracy = me.accuracy || (totalQuestions > 0 ? Math.round((questionsCleared / totalQuestions) * 100) : 0);
-      const score = me.score || (questionsCleared * 100 + (accuracy >= 80 ? 150 : 50));
+      const accuracy = me.accuracy !== undefined ? me.accuracy : (totalQuestions > 0 ? Math.round((questionsCleared / totalQuestions) * 100) : 0);
+      const score = me.score !== undefined ? me.score : (questionsCleared * 100 + (accuracy >= 80 ? 150 : 50));
       const lang = matchData.language || "javascript";
+      const bossDefeated = Boolean(me.bossDefeated || result.bossDefeated);
+      const passed = Boolean(me.passed !== undefined ? me.passed : result.passed);
 
       try {
         const completionRes = await completeLevel(levelId, {
@@ -226,7 +245,9 @@ export default function App() {
           accuracy,
           questionsCleared,
           totalQuestions,
-          language: lang
+          language: lang,
+          bossDefeated,
+          passed
         });
         setMatchData(null);
         setCampaignResult(completionRes);
@@ -234,7 +255,7 @@ export default function App() {
       } catch (err) {
         console.error("[App] completeLevel error:", err);
         setMatchData(null);
-        setCampaignResult({ passed: false, score, accuracy });
+        setCampaignResult({ passed, score, accuracy });
       }
     } else {
       setMatchResult(result);
@@ -299,6 +320,7 @@ export default function App() {
           onOpenAssist={() => setStickyPanel((prev) => (prev === "assist" ? null : "assist"))}
           onOpenHistory={() => setStickyPanel((prev) => (prev === "history" ? null : "history"))}
           onOpenTheme={() => setStickyPanel((prev) => (prev === "theme" ? null : "theme"))}
+          onOpenSettings={() => setStickyPanel((prev) => (prev === "settings" ? null : "settings"))}
         />
       )}
 
@@ -325,6 +347,11 @@ export default function App() {
             matchData={matchData}
             player={{ ...authUser, ...profile }}
             onMatchEnd={handleMatchEnd}
+            onBack={() => {
+              setMatchData(null);
+              setActiveView(matchData?.mode === "campaign" ? "world" : "hub");
+              window.scrollTo({ top: 0, behavior: "instant" });
+            }}
           />
         ) : showHomePage ? (
           <HomePage
@@ -332,17 +359,22 @@ export default function App() {
             onEnterArena={() => {
               setShowHomePage(false);
               setActiveView("hub");
+              window.scrollTo({ top: 0, behavior: "instant" });
             }}
             onNavigateSection={(sectionId) => {
               setShowHomePage(false);
               setActiveView(sectionId);
+              window.scrollTo({ top: 0, behavior: "instant" });
             }}
           />
         ) : activeView === "arena" || activeView === "ai" ? (
           <LobbyPage
             mode={activeView}
             onMatchStart={handleMatchStart}
-            onCancel={() => setActiveView("hub")}
+            onCancel={() => {
+              setActiveView("hub");
+              window.scrollTo({ top: 0, behavior: "instant" });
+            }}
           />
         ) : activeView === "world" ? (
           <CampaignMapPage
@@ -350,16 +382,30 @@ export default function App() {
             onStartLevel={({ levelId, levelConfig, language }) => {
               handleStartCampaignLevel({ levelId, levelConfig, language: language || "javascript" });
             }}
-            onBack={() => setActiveView("hub")}
+            onBack={() => {
+              setShowHomePage(true);
+              setActiveView("hub");
+              window.scrollTo({ top: 0, behavior: "instant" });
+            }}
           />
         ) : activeView === "vault" ? (
-          <VaultPage onBack={() => setActiveView("hub")} />
+          <VaultPage onBack={() => {
+            setActiveView("hub");
+            window.scrollTo({ top: 0, behavior: "instant" });
+          }} />
         ) : activeView === "leaderboard" ? (
-          <LeaderboardPage currentUserId={authUser.id} onBack={() => setActiveView("hub")} />
+          <LeaderboardPage currentUserId={authUser.id} onBack={() => {
+            setActiveView("hub");
+            window.scrollTo({ top: 0, behavior: "instant" });
+          }} />
         ) : (
           <MainLevelHub
             player={profile}
             onStartLevel={handleStartCampaignLevel}
+            onBack={() => {
+              setShowHomePage(true);
+              window.scrollTo({ top: 0, behavior: "instant" });
+            }}
           />
         )}
       </main>
@@ -375,6 +421,10 @@ export default function App() {
 
       {stickyPanel === "theme" && (
         <ThemeStickyNote onClose={() => setStickyPanel(null)} />
+      )}
+
+      {stickyPanel === "settings" && (
+        <SettingsStickyNote onClose={() => setStickyPanel(null)} />
       )}
 
       {/* Match Result Modals */}
@@ -393,6 +443,7 @@ export default function App() {
             setCampaignResult(null);
             setShowHomePage(false);
             setActiveView("world");
+            window.scrollTo({ top: 0, behavior: "instant" });
           }}
         />
       )}
